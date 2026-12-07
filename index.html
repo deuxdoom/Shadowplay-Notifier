@@ -158,8 +158,8 @@ p { text-wrap: pretty; }
   font-size: 14px; font-weight: 650; letter-spacing: -.01em;
   transition: background .2s, border-color .2s, color .2s, box-shadow .2s;
 }
-.btn-main { background: var(--rec); color: #fff; }
-.btn-main:hover { background: #ff5158; box-shadow: 0 0 0 4px #ff3b4622; }
+.btn-main { background: #c62034; color: #fff; }
+.btn-main:hover { background: #d22638; box-shadow: 0 0 0 4px #ff3b4622; }
 .btn-sub { border-color: var(--line-hi); color: var(--muted); }
 .btn-sub:hover { border-color: var(--muted); color: var(--ink); background: #ffffff06; }
 .dlnote { margin-top: 14px; color: var(--faint); font-size: 12.5px; }
@@ -355,7 +355,7 @@ footer .links { display: flex; gap: 18px; flex: none; }
 <header class="topbar">
   <a class="name" href="#top"><img src="assets/appicon.svg" alt="">ShadowPlay Notifier</a>
   <span class="spacer"></span>
-  <a class="mini" data-exe href="https://github.com/deuxdoom/Shadowplay-Notifier/releases/latest/download/ShadowPlayNotifier.exe">내려받기 (EXE)</a>
+  <a class="mini" data-exe href="https://github.com/deuxdoom/Shadowplay-Notifier/releases/latest"><span data-download-label>릴리스 보기</span></a>
 </header>
 
 <main id="top">
@@ -365,8 +365,8 @@ footer .links { display: flex; gap: 18px; flex: none; }
   <div class="shell hero-inner">
     <div class="hero-tags">
       <p class="status"><span class="dot"></span><span class="mono">Watching · Idle</span></p>
-      <a class="relpill" href="https://github.com/deuxdoom/Shadowplay-Notifier/releases/latest">
-        <span class="mono">Release</span><b data-ver>2.7.4</b>
+      <a class="relpill" data-release href="https://github.com/deuxdoom/Shadowplay-Notifier/releases/latest">
+        <span class="mono">Release</span><b hidden data-ver>2.7.5</b>
         <svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
       </a>
     </div>
@@ -379,14 +379,14 @@ footer .links { display: flex; gap: 18px; flex: none; }
           녹화가 없는 동안에는 시계와 날씨, 듣고 있는 음악을 띄웁니다.
         </p>
         <div class="cta">
-          <a class="btn btn-main" id="dl" data-exe href="https://github.com/deuxdoom/Shadowplay-Notifier/releases/latest/download/ShadowPlayNotifier.exe">
-            <svg class="icon" style="width:18px;height:18px"><use href="#i-down"/></svg>내려받기 (EXE)
+          <a class="btn btn-main" id="dl" data-exe href="https://github.com/deuxdoom/Shadowplay-Notifier/releases/latest">
+            <svg class="icon" style="width:18px;height:18px"><use href="#i-down"/></svg><span data-download-label>릴리스에서 내려받기</span>
           </a>
           <a class="btn btn-sub" href="https://github.com/deuxdoom/Shadowplay-Notifier">
             <svg class="icon" style="width:18px;height:18px"><use href="#i-github"/></svg>GitHub 저장소
           </a>
         </div>
-        <p class="dlnote"><code>ShadowPlayNotifier.exe</code> <span id="dlsize">· 18.1 MB</span> · 설치 과정 없이 바로 실행합니다.</p>
+        <p class="dlnote"><code>ShadowPlayNotifier.exe</code> <span id="dlsize" hidden></span> · 설치 과정 없이 바로 실행합니다.</p>
         <dl class="specs">
           <div><dt>Platform</dt><dd>Windows 10 · 11</dd></div>
           <div><dt>Install</dt><dd>실행 파일 하나를 받아 그대로 실행합니다. Python 을 설치하지 않습니다.</dd></div>
@@ -442,7 +442,7 @@ footer .links { display: flex; gap: 18px; flex: none; }
       <article class="cell">
         <div class="cell-top"><svg class="icon"><use href="#i-list"/></svg><span class="no">02</span></div>
         <h3>녹화 정보 확인</h3>
-        <p>저장 폴더와 파일 이름, 경과 시간, 용량, 비트레이트, 마지막으로 파일이 커진 시각을 함께 보여 줍니다.</p>
+        <p>저장 폴더와 파일 이름, 경과 시간, 용량, 비트레이트, 마지막 파일 증가 시각을 보여 줍니다. 트레이의 최근 녹화에서 이번 실행의 이력 최대 20건을 확인하고 파일 경로를 복사할 수 있습니다.</p>
       </article>
       <article class="cell">
         <div class="cell-top"><svg class="icon"><use href="#i-shield"/></svg><span class="no">03</span></div>
@@ -452,7 +452,7 @@ footer .links { display: flex; gap: 18px; flex: none; }
       <article class="cell">
         <div class="cell-top"><svg class="icon"><use href="#i-clock"/></svg><span class="no">04</span></div>
         <h3>시계와 날씨</h3>
-        <p>Pretendard JP로 맞춘 큰 시계와 날짜, 요일에 더해 기온과 오늘 달, 날씨 정보를 띄웁니다. 시계·날짜·배경 시간대는 Windows의 현재 현지 시각을 따릅니다. 시계를 누르면 24시간과 12시간 표시를 오갑니다. 시·분·초의 숫자 간격과 자리를 고정해 전환하거나 시각이 바뀌어도 위치가 흔들리지 않으며, 12시간에서는 앞자리 0만 비웁니다. AM 은 연두, PM 은 라일락이고 토요일과 일요일도 색으로 구분합니다. 콜론만 매초 깜빡이고 초 숫자는 계속 표시됩니다. 날씨는 Open-Meteo 에서 받으며 API 키가 필요 없고, 볼 곳은 도시 이름으로 고릅니다.</p>
+        <p>Pretendard JP로 맞춘 큰 시계와 날짜, 요일에 더해 기온과 오늘 달, 날씨 정보를 띄웁니다. 시계·날짜·배경 시간대는 Windows의 현재 현지 시각을 따릅니다. 시계를 누르면 24시간과 12시간 표시를 오갑니다. 시·분·초의 숫자 간격과 자리를 고정해 전환하거나 시각이 바뀌어도 위치가 흔들리지 않으며, 12시간에서는 앞자리 0만 비웁니다. AM 은 연두, PM 은 라일락이고 토요일과 일요일도 색으로 구분합니다. 콜론만 매초 깜빡이고 초 숫자는 계속 표시됩니다. 날씨는 Open-Meteo 에서 받으며 API 키가 필요 없고, 볼 곳은 도시 이름으로 고릅니다. 조회에 실패하면 그렇다고 알리고, 오래된 날씨에는 몇 시간 전 값인지 함께 적습니다.</p>
       </article>
       <article class="cell">
         <div class="cell-top"><svg class="icon"><use href="#i-music"/></svg><span class="no">05</span></div>
@@ -462,7 +462,7 @@ footer .links { display: flex; gap: 18px; flex: none; }
       <article class="cell">
         <div class="cell-top"><svg class="icon"><use href="#i-wave"/></svg><span class="no">06</span></div>
         <h3>소리에 맞춰 움직이는 파형</h3>
-        <p>스피커로 나가는 소리를 24개 대역으로 나누어 24개의 무지개색 막대로 그립니다. 각 막대는 해당 대역의 실제 세기를 따라 움직입니다. 소리는 녹음하거나 저장하지 않으며, 기본 출력 장치를 바꾸거나 헤드셋을 끊어도 새 장치를 따라갑니다.</p>
+        <p>스피커 출력의 24개 주파수 대역을 무지개색 막대로 그립니다. 환경설정에서 소리 막대를 끄거나 날씨 장식과 곡명 이동을 줄일 수 있습니다. 소리를 저장하지 않으며, 출력 장치가 바뀌면 새 장치를 따라갑니다.</p>
       </article>
       <article class="cell">
         <div class="cell-top"><svg class="icon"><use href="#i-season"/></svg><span class="no">07</span></div>
@@ -472,12 +472,12 @@ footer .links { display: flex; gap: 18px; flex: none; }
       <article class="cell">
         <div class="cell-top"><svg class="icon"><use href="#i-monitor"/></svg><span class="no">08</span></div>
         <h3>보조 모니터와 전체화면</h3>
-        <p>창 크기와 같은 해상도의 모니터를 자동으로 찾아 그 자리에 띄웁니다. 전체화면으로 바꾸면 글자와 정보 영역이 해상도에 맞추어 함께 커집니다.</p>
+        <p>해상도가 표시된 목록에서 화면을 고르거나 960×640 패널을 자동으로 찾습니다. 보조 모니터가 분리되면 창을 옮기고, 다시 연결되면 보조 화면의 전체화면을 복원합니다.</p>
       </article>
       <article class="cell">
         <div class="cell-top"><svg class="icon"><use href="#i-tray"/></svg><span class="no">09</span></div>
         <h3>트레이에서 계속 실행</h3>
-        <p>창을 닫으면 알림 영역으로 들어가 녹화 감시만 이어 갑니다. 트레이 메뉴에서 ‘윈도우 시작 시 실행’을 체크하면 로그인 후 자동으로 켜지고, ‘최신 버전 확인’으로 새 버전을 받아 그 자리에서 설치합니다.</p>
+        <p>창을 닫으면 알림 영역에서 녹화 감시를 계속합니다. 녹화 폴더나 드라이브 여유 공간에 문제가 생기면 트레이 툴팁에도 표시합니다. 트레이 메뉴에서 자동 실행과 업데이트를 관리합니다.</p>
       </article>
       <article class="cell">
         <div class="cell-top"><svg class="icon"><use href="#i-globe"/></svg><span class="no">10</span></div>
@@ -567,8 +567,8 @@ footer .links { display: flex; gap: 18px; flex: none; }
       <p>녹화할 때는 녹화 상태를, 그렇지 않을 때는 시계와 날씨와 음악을 띄웁니다. 무료 오픈소스(MIT)이며, 실행 파일은 공식 배포처에서 내려받으십시오.</p>
     </div>
     <div class="cta">
-      <a class="btn btn-main" data-exe href="https://github.com/deuxdoom/Shadowplay-Notifier/releases/latest/download/ShadowPlayNotifier.exe">
-        <svg class="icon" style="width:18px;height:18px"><use href="#i-down"/></svg>내려받기 (EXE)
+      <a class="btn btn-main" data-exe href="https://github.com/deuxdoom/Shadowplay-Notifier/releases/latest">
+        <svg class="icon" style="width:18px;height:18px"><use href="#i-down"/></svg><span data-download-label>릴리스에서 내려받기</span>
       </a>
       <a class="btn btn-sub" href="https://github.com/deuxdoom/Shadowplay-Notifier/releases">
         <svg class="icon" style="width:18px;height:18px"><use href="#i-github"/></svg>지난 버전 보기
@@ -584,7 +584,7 @@ footer .links { display: flex; gap: 18px; flex: none; }
     <span>ShadowPlay Notifier</span>
     <span>Windows 10 · 11</span>
     <span>MIT License</span>
-    <span class="last" id="ver">2.7.4</span>
+    <span class="last" hidden id="ver">2.7.5</span>
   </div>
   <footer>
     <div class="rows">
@@ -635,34 +635,35 @@ footer .links { display: flex; gap: 18px; flex: none; }
   targets.forEach(function (t) { if (t) spy.observe(t); });
 })();
 
-// 최신 릴리스에서 버전과 실행 파일 크기를 받아 갱신합니다.
-// 조회에 실패해도 적어 둔 값과 latest 내려받기 주소가 그대로 남습니다.
+// 올라간 EXE를 확인한 뒤 같은 릴리스의 버전, 파일 크기, 링크를 함께 바꿉니다.
+// 확인할 수 없으면 GitHub 릴리스 페이지에서 파일을 찾을 수 있습니다.
 fetch('https://api.github.com/repos/deuxdoom/Shadowplay-Notifier/releases/latest')
   .then(function (r) { return r.ok ? r.json() : null; })
   .then(function (d) {
-    if (!d) return;
-
-    if (d.tag_name) {
-      var t = String(d.tag_name);
-      // 버전은 앞에 v 없이 숫자만 적습니다. 태그에 v 가 붙어 있어도 떼어 냅니다.
-      var label = /^[vV]/.test(t) ? t.slice(1) : t;
-      document.getElementById('ver').textContent = label;
-      Array.prototype.forEach.call(document.querySelectorAll('[data-ver]'), function (el) {
-        el.textContent = label;
-      });
-    }
-
-    var exe = (d.assets || []).filter(function (a) { return a.name === 'ShadowPlayNotifier.exe'; })[0];
+    if (!d || d.draft || d.prerelease || !Array.isArray(d.assets)
+        || !/^[vV]?\d+\.\d+\.\d+$/.test(d.tag_name)) return;
+    var release = 'https://github.com/deuxdoom/Shadowplay-Notifier/releases/';
+    var tag = encodeURIComponent(d.tag_name);
+    var download = release + 'download/' + tag + '/ShadowPlayNotifier.exe';
+    var exe = d.assets.find(function (a) {
+      return a && a.name === 'ShadowPlayNotifier.exe' && a.state === 'uploaded'
+        && Number.isSafeInteger(a.size) && a.size > 0 && a.browser_download_url === download;
+    });
     if (!exe) return;
 
+    var label = d.tag_name.replace(/^[vV]/, '');
+    document.querySelectorAll('[data-ver], #ver').forEach(function (el) {
+      el.textContent = label;
+      el.hidden = false;
+    });
     var size = document.getElementById('dlsize');
-    if (size && exe.size) size.textContent = '· ' + (exe.size / 1048576).toFixed(1) + ' MB';
-
-    if (exe.browser_download_url) {
-      Array.prototype.forEach.call(document.querySelectorAll('[data-exe]'), function (a) {
-        a.href = exe.browser_download_url;
-      });
-    }
+    size.textContent = '· ' + (exe.size / 1048576).toFixed(1) + ' MB';
+    size.hidden = false;
+    document.querySelector('[data-release]').href = release + 'tag/' + tag;
+    document.querySelectorAll('[data-exe]').forEach(function (a) { a.href = download; });
+    document.querySelectorAll('[data-download-label]').forEach(function (el) {
+      el.textContent = '내려받기 (EXE)';
+    });
   })
   .catch(function () {});
 </script>

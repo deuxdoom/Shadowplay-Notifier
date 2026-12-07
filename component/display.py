@@ -86,32 +86,65 @@ def center_in(rect):
             top + max(0, (height - WIN_H) // 2))
 
 
+# 실제로 쓸 모니터를 고른 까닭입니다. 환경설정 창이 결과를 설명할 때 씁니다.
+CHOSEN = "chosen"     # 지정한 모니터를 그대로 씁니다
+AUTO = "auto"         # 자동 선택입니다
+MISSING = "missing"   # 지정한 번호의 모니터가 연결되어 있지 않습니다
+SMALL = "small"       # 지정한 모니터가 창보다 작습니다
+
+
+def primary_index(rects):
+    """모니터 목록에서 주 모니터(좌표 0,0 을 품은 화면)의 번호를 돌려줍니다."""
+    for number, (left, top, width, height) in enumerate(rects):
+        if left <= 0 < left + width and top <= 0 < top + height:
+            return number
+    return 0 if rects else None
+
+
+def choose_monitor(index, rects=None):
+    """설정한 번호로 실제로 창을 놓을 모니터를 정합니다.
+
+    (모니터 번호, 까닭) 을 돌려줍니다. 번호는 :func:`monitor_rects` 목록의
+    자리이고, 모니터를 못 읽으면 None 입니다. index 가 0 이상이면 그 모니터를
+    쓰되, 없거나(MISSING) 창보다 작으면(SMALL) 자동 선택으로 물러섭니다.
+    자동 선택은 창 크기와 정확히 같은 모니터를 먼저 찾고, 그런 모니터가 없으면
+    주 모니터를 씁니다. 보조 모니터가 없거나 해상도가 다른 환경에서도 창이
+    화면 밖으로 나가지 않게 하기 위해서입니다.
+    """
+    rects = monitor_rects() if rects is None else list(rects)
+    reason = AUTO
+    if index >= 0:
+        if index >= len(rects):
+            reason = MISSING
+        elif rects[index][2] >= WIN_W and rects[index][3] >= WIN_H:
+            return index, CHOSEN
+        else:
+            reason = SMALL
+    for number, rect in enumerate(rects):
+        if rect[2] == WIN_W and rect[3] == WIN_H:
+            return number, reason
+    return primary_index(rects), reason
+
+
 def window_position(index):
     """창을 놓을 좌표를 정합니다. 모니터를 못 읽으면 None 을 돌려줍니다.
 
-    index 가 0 이상이면 그 모니터를 쓰되, 없거나 창보다 작으면 물러섭니다.
-    음수(자동)이면 창 크기와 정확히 같은 모니터를 먼저 찾고, 그런 모니터가
-    없으면 주 모니터 한가운데에 놓습니다. 보조 모니터가 없거나 해상도가 다른
-    환경에서도 창이 화면 밖으로 나가지 않게 하기 위해서입니다.
+    어느 모니터를 쓸지는 :func:`choose_monitor` 가 정합니다.
     """
     rects = monitor_rects()
     if not rects:
         return None
-    if 0 <= index < len(rects):
-        chosen = rects[index]
-        if chosen[2] >= WIN_W and chosen[3] >= WIN_H:
-            return center_in(chosen)
+    number, reason = choose_monitor(index, rects)
+    rect = rects[number]
+    if reason == SMALL:
         detail("[표시] %d번 모니터(%dx%d)가 창보다 작아 자동 선택으로 넘어갑니다."
-            % (index, chosen[2], chosen[3]))
-    elif index >= 0:
+               % (index, rects[index][2], rects[index][3]))
+    elif reason == MISSING:
         detail("[표시] %d번 모니터가 없어 자동 선택으로 넘어갑니다. (연결된 모니터 %d개)"
-            % (index, len(rects)))
-
-    for rect in rects:
+               % (index, len(rects)))
+    if reason != CHOSEN:
         if rect[2] == WIN_W and rect[3] == WIN_H:
             detail("[표시] 창 크기와 같은 모니터를 찾았습니다: %s" % (rect,))
-            return center_in(rect)
-
-    primary = monitor_for_point(0, 0) or rects[0]
-    detail("[표시] 주 모니터 한가운데에 표시합니다: %s" % (primary,))
-    return center_in(primary)
+        else:
+            detail("[표시] 주 모니터 한가운데에 표시합니다: %s" % (rect,))
+    return center_in(rect)

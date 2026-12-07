@@ -74,7 +74,8 @@ _api(shell32, "Shell_NotifyIconW", [w.DWORD, ctypes.POINTER(NOTIFYICONDATA)], w.
 
 
 class TrayIcon:
-    COMMANDS = {1: "show", 5: "settings", 8: "startup", 9: "update", 6: "github", 7: "quit"}
+    COMMANDS = {1: "show", 5: "settings", 10: "history", 8: "startup", 9: "update",
+                6: "github", 7: "quit"}
 
     def __init__(self, root, actions, state, startup_state=None):
         self.root, self.actions, self.state = root, actions, state
@@ -180,6 +181,7 @@ class TrayIcon:
         return [(0, "ShadowPlay Notifier", 2), (0, "", 0x800),
                 (1, tr("창 열기"), 0),
                 (5, tr("환경설정"), 0),
+                (10, tr("최근 녹화"), 0),
                 (8, tr("윈도우 시작 시 실행"), 8 if self.startup_state() else 0),
                 (9, tr("최신 버전 확인"), 0),
                 (6, tr("GitHub 프로젝트"), 0),
@@ -206,6 +208,10 @@ class TrayIcon:
         state = self.state()
         tip = "ShadowPlay Notifier · " + tr(
             "녹화 중" if state.get("recording") else "녹화 대기")
+        # 창을 트레이로 숨겨 두어도 감시 폴더 문제를 알 수 있게 덧붙입니다.
+        # 툴팁 칸은 끝의 NUL 을 포함해 128자입니다.
+        if state.get("warning"):
+            tip = (tip + " · ⚠ " + state["warning"])[:127]
         if tip != self._tip:
             self._tip = tip
             self._data.szTip = tip

@@ -12,6 +12,7 @@ import ctypes
 import math
 import os
 import struct
+import threading
 import zlib
 from ctypes import byref, c_void_p
 
@@ -57,9 +58,19 @@ ole32.CreateStreamOnHGlobal.argtypes = [c_void_p, ctypes.c_int,
 ole32.CreateStreamOnHGlobal.restype = ctypes.HRESULT
 gdiplus.GdipCreateBitmapFromStream.argtypes = [c_void_p, ctypes.POINTER(c_void_p)]
 gdiplus.GdipCreateBitmapFromStream.restype = ctypes.c_int
+# 토큰은 ULONG_PTR 이라 64비트에서 8바이트입니다. c_ulong(4바이트)에 받으면
+# GdiplusStartup 이 옆 메모리까지 덮어씁니다(2.7.4 까지의 문제).
+gdiplus.GdiplusStartup.argtypes = [ctypes.POINTER(ctypes.c_size_t),
+                                   ctypes.POINTER(_StartupInput), c_void_p]
+gdiplus.GdiplusStartup.restype = ctypes.c_int
 
-_token = ctypes.c_ulong()
+_token = ctypes.c_size_t()
 _ready = False
+# 커버는 곡 조회 스레드에서, 배경은 작업 스레드에서 처음 부르므로 켜는 일을 한 번만 하게 막습니다.
+_start_lock = threading.Lock()
+# 스트림에서 푼 비트맵은 GDI+ 가 필요할 때 스트림을 다시 읽으므로, 비트맵을 놓을 때까지
+# 스트림도 함께 들고 있습니다. 열쇠는 비트맵 포인터 값입니다.
+_streams = {}
 
 
 def start():
@@ -67,23 +78,27 @@ def start():
     global _ready
     if _ready:
         return True
-    try:
-        si = _StartupInput(1, None, 0, 0)
-        status = gdiplus.GdiplusStartup(byref(_token), byref(si), None)
-        _ready = (status == 0)
-        if not _ready:
-            log("[그림] GDI+ 를 켜지 못했습니다 (%d)" % status)
-    except Exception as exc:
-        log("[그림] GDI+ 를 켜지 못했습니다: %s" % exc)
-        _ready = False
-    return _ready
+    with _start_lock:
+        if _ready:
+            return True
+        try:
+            si = _StartupInput(1, None, 0, 0)
+            status = gdiplus.GdiplusStartup(byref(_token), byref(si), None)
+            _ready = (status == 0)
+            if not _ready:
+                log("[그림] GDI+ 를 켜지 못했습니다 (%d)" % status)
+        except Exception as exc:
+            log("[그림] GDI+ 를 켜지 못했습니다: %s" % exc)
+            _ready = False
+        return _ready
 
 
 def _bitmap_from_bytes(data):
     """메모리에 있는 그림 바이트로 GDI+ 비트맵을 만듭니다.
 
     스트림에 메모리 소유권을 넘기므로(fDeleteOnRelease), 스트림을 놓아주면
-    잡아 둔 메모리도 함께 풀립니다.
+    잡아 둔 메모리도 함께 풀립니다. 스트림은 비트맵과 수명을 같이 하므로
+    돌려받은 비트맵은 반드시 :func:`_dispose` 로 놓습니다.
     """
     size = len(data)
     handle = kernel32.GlobalAlloc(0x0002, size)  # GMEM_MOVEABLE
@@ -105,11 +120,21 @@ def _bitmap_from_bytes(data):
 
     bitmap = c_void_p()
     status = gdiplus.GdipCreateBitmapFromStream(stream, byref(bitmap))
-    # 비트맵이 만들어졌으면 그림 자료를 이미 읽었으므로 스트림은 놓아줍니다.
-    _release_com(stream)
-    if status:
+    if status or not bitmap:
+        # 손상된 그림이면 만든 것이 있어도 바로 놓고 스트림(과 그 메모리)도 풉니다.
+        if bitmap:
+            gdiplus.GdipDisposeImage(bitmap)
+        _release_com(stream)
         raise OSError("그림을 풀지 못했습니다 (%d)" % status)
+    _streams[bitmap.value] = stream
     return bitmap
+
+
+def _dispose(bitmap):
+    """비트맵을 놓고, 스트림에서 푼 것이면 그 스트림도 이어서 놓습니다."""
+    if bitmap:
+        gdiplus.GdipDisposeImage(bitmap)
+        _release_com(_streams.pop(bitmap.value, None))
 
 
 def _release_com(ptr):
@@ -120,8 +145,10 @@ def _release_com(ptr):
 
 def _new_bitmap(width, height):
     bitmap = c_void_p()
-    gdiplus.GdipCreateBitmapFromScan0(width, height, 0,
-                                      PIXEL_FORMAT_32BPP_ARGB, None, byref(bitmap))
+    status = gdiplus.GdipCreateBitmapFromScan0(width, height, 0,
+                                               PIXEL_FORMAT_32BPP_ARGB, None, byref(bitmap))
+    if status or not bitmap:
+        raise OSError("빈 그림을 만들지 못했습니다 (%d)" % status)
     return bitmap
 
 
@@ -154,12 +181,22 @@ def _to_ppm(bitmap, width, height):
 def _draw_scaled(src, width, height):
     dst = _new_bitmap(width, height)
     graphics = c_void_p()
-    gdiplus.GdipGetImageGraphicsContext(dst, byref(graphics))
-    gdiplus.GdipSetInterpolationMode(graphics, INTERPOLATION_HQ_BICUBIC)
-    # 가장자리에서 바깥 픽셀을 끌어오지 않도록 감싸기 방식을 지정합니다.
-    gdiplus.GdipSetPixelOffsetMode(graphics, 2)  # Half
-    gdiplus.GdipDrawImageRectI(graphics, src, 0, 0, width, height)
-    gdiplus.GdipDeleteGraphics(graphics)
+    try:
+        status = gdiplus.GdipGetImageGraphicsContext(dst, byref(graphics))
+        if status:
+            raise OSError("그림을 그릴 준비를 하지 못했습니다 (%d)" % status)
+        gdiplus.GdipSetInterpolationMode(graphics, INTERPOLATION_HQ_BICUBIC)
+        # 가장자리에서 바깥 픽셀을 끌어오지 않도록 감싸기 방식을 지정합니다.
+        gdiplus.GdipSetPixelOffsetMode(graphics, 2)  # Half
+        status = gdiplus.GdipDrawImageRectI(graphics, src, 0, 0, width, height)
+        if status:
+            raise OSError("그림을 줄이거나 늘리지 못했습니다 (%d)" % status)
+    except Exception:
+        _dispose(dst)
+        raise
+    finally:
+        if graphics:
+            gdiplus.GdipDeleteGraphics(graphics)
     return dst
 
 
@@ -178,9 +215,9 @@ def cover_ppm(data, size):
         return None
     finally:
         if dst:
-            gdiplus.GdipDisposeImage(dst)
+            _dispose(dst)
         if src:
-            gdiplus.GdipDisposeImage(src)
+            _dispose(src)
 
 
 def photo_rgb(data, width, height):
@@ -206,9 +243,9 @@ def photo_rgb(data, width, height):
         if graphics:
             gdiplus.GdipDeleteGraphics(graphics)
         if dst:
-            gdiplus.GdipDisposeImage(dst)
+            _dispose(dst)
         if src:
-            gdiplus.GdipDisposeImage(src)
+            _dispose(src)
 
 
 def rounded_cover_png(data, size, radius):
@@ -258,11 +295,16 @@ def dominant_color(data, fallback=(120, 120, 132)):
         small = _draw_scaled(src, side, side)
         data_out = _BitmapData()
         rect = _Rect(0, 0, side, side)
-        gdiplus.GdipBitmapLockBits(small, byref(rect), 1,
-                                   PIXEL_FORMAT_32BPP_ARGB, byref(data_out))
-        raw = ctypes.string_at(data_out.Scan0, data_out.Stride * side)
-        stride = data_out.Stride
-        gdiplus.GdipBitmapUnlockBits(small, byref(data_out))
+        status = gdiplus.GdipBitmapLockBits(small, byref(rect), 1,
+                                            PIXEL_FORMAT_32BPP_ARGB, byref(data_out))
+        # 잠그지 못했으면 Scan0 이 비어 있으므로 읽지 않습니다.
+        if status or not data_out.Scan0:
+            raise OSError("대표색 픽셀을 읽지 못했습니다 (%d)" % status)
+        try:
+            raw = ctypes.string_at(data_out.Scan0, data_out.Stride * side)
+            stride = data_out.Stride
+        finally:
+            gdiplus.GdipBitmapUnlockBits(small, byref(data_out))
 
         best, best_score = fallback, -1.0
         for y in range(side):
@@ -280,9 +322,9 @@ def dominant_color(data, fallback=(120, 120, 132)):
         return fallback
     finally:
         if small:
-            gdiplus.GdipDisposeImage(small)
+            _dispose(small)
         if src:
-            gdiplus.GdipDisposeImage(src)
+            _dispose(src)
 
 
 def _bitmap_from_rgb(pixels, width, height, alpha=255):
@@ -295,7 +337,7 @@ def _bitmap_from_rgb(pixels, width, height, alpha=255):
     status = gdiplus.GdipBitmapLockBits(bitmap, byref(rect), 2,
                                       PIXEL_FORMAT_32BPP_ARGB, byref(data))
     if status:
-        gdiplus.GdipDisposeImage(bitmap)
+        _dispose(bitmap)
         raise OSError("RGB bitmap lock failed (%d)" % status)
     try:
         rgba = bytearray(width * height * 4)
@@ -310,7 +352,7 @@ def _bitmap_from_rgb(pixels, width, height, alpha=255):
                                raw[y * width * 4:(y + 1) * width * 4], width * 4)
     except Exception:
         gdiplus.GdipBitmapUnlockBits(bitmap, byref(data))
-        gdiplus.GdipDisposeImage(bitmap)
+        _dispose(bitmap)
         raise
     gdiplus.GdipBitmapUnlockBits(bitmap, byref(data))
     return bitmap
@@ -343,9 +385,9 @@ def blend_rgb(first, second, width, height, fraction):
         if graphics:
             gdiplus.GdipDeleteGraphics(graphics)
         if src:
-            gdiplus.GdipDisposeImage(src)
+            _dispose(src)
         if dst:
-            gdiplus.GdipDisposeImage(dst)
+            _dispose(dst)
 
 
 def upscale_rgb(pixels, small_w, small_h, width, height):
@@ -369,9 +411,9 @@ def upscale_rgb(pixels, small_w, small_h, width, height):
         return None
     finally:
         if dst:
-            gdiplus.GdipDisposeImage(dst)
+            _dispose(dst)
         if src:
-            gdiplus.GdipDisposeImage(src)
+            _dispose(src)
 
 
 # 실제 달 사진입니다. 배경을 지우고 정사각형에 꽉 차게 맞춰 두었습니다.
@@ -414,9 +456,9 @@ def _moon_source(size):
         return None
     finally:
         if dst:
-            gdiplus.GdipDisposeImage(dst)
+            _dispose(dst)
         if src:
-            gdiplus.GdipDisposeImage(src)
+            _dispose(src)
     _moon_surface.clear()
     _moon_surface[size] = rgba
     return rgba

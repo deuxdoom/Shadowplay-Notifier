@@ -61,6 +61,23 @@ def scan(dirs, patterns, min_size, recursive=True):
     return found
 
 
+def folder_state(path):
+    """감시 폴더를 읽을 수 있는지 봅니다. ``""``, ``"missing"``, ``"denied"`` 가운데 하나입니다.
+
+    :func:`scan` 은 폴더가 없거나 권한이 없어 읽지 못해도 조용히 건너뜁니다.
+    그래서 화면에 알릴 상태는 여기에서 따로 봅니다. 폴더를 열어 첫 항목까지만
+    읽으므로 폴더가 커도 빠릅니다. 네트워크 드라이브가 끊긴 경우도 ``missing`` 입니다.
+    """
+    try:
+        with os.scandir(path) as entries:
+            next(entries, None)
+    except PermissionError:
+        return "denied"
+    except (OSError, ValueError):
+        return "missing"
+    return ""
+
+
 def being_written(path):
     """다른 프로세스가 이 파일을 쓰기 위해 열어 두고 있는지 알아봅니다.
 
@@ -88,14 +105,15 @@ def being_written(path):
 def human(n):
     n = float(n)
     for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024 or unit == "GB":
+        if n < 1024:
             return "%d B" % int(n) if unit == "B" else "%.1f %s" % (n, unit)
         n /= 1024
-    return "%.1f GB" % n
+    return "%.1f TB" % n
 
 
 def hms(seconds):
-    s = int(seconds)
+    # 음수가 들어와도 「-1:59:50」처럼 적지 않습니다.
+    s = max(0, int(seconds))
     return "%d:%02d:%02d" % (s // 3600, (s % 3600) // 60, s % 60)
 
 

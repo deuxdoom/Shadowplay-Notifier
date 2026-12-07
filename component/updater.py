@@ -35,6 +35,36 @@ class Cancelled(UpdateError):
     pass
 
 
+class CancelGate:
+    """다운로드 취소 접수와 파일 확인 시작을 자물쇠 하나로 가릅니다."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._committed = False
+
+    def cancel(self):
+        """취소를 받았으면 True, 다운로드가 끝났으면 False 입니다."""
+        with self._lock:
+            if not self._committed:
+                self._cancelled = True
+            return self._cancelled
+
+    def commit(self):
+        """앞서 받은 취소가 없으면 다운로드 완료로 정하고 True 를 돌려줍니다."""
+        with self._lock:
+            if not self._cancelled:
+                self._committed = True
+            return self._committed
+
+    def is_set(self):
+        return self._cancelled
+
+    def cancellable(self):
+        with self._lock:
+            return not (self._cancelled or self._committed)
+
+
 def version_tuple(tag):
     match = re.fullmatch(r"[vV]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z.-]+)?", str(tag))
     if not match:
@@ -164,6 +194,8 @@ def download(release, destination, report, cancel):
                        "%.1f / %.1f MB" % (received / 1048576, release.size / 1048576))
             output.flush()
             os.fsync(output.fileno())
+        if not cancel.commit():
+            raise Cancelled(tr("업데이트를 취소했습니다."))
         report("verify", 78, tr("파일 크기와 SHA-256을 확인하고 있습니다."))
         verify_exe(destination, release.size, release.sha256)
     except BaseException:
@@ -197,8 +229,6 @@ def install(release, target, arguments, report, cancel):
     replaced = False
     try:
         download(release, payload, report, cancel)
-        if cancel.is_set():
-            raise Cancelled(tr("업데이트를 취소했습니다."))
         shutil.copy2(target, backup)
         original_hash = file_hash(backup)
         if original_hash != file_hash(target):

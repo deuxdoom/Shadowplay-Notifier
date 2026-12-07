@@ -137,6 +137,9 @@ class WallpaperView:
         self._weather_motion = ""
         self._bg_pixels = self._fade_source = self._fade_target = None
         self._fade_at = self._paint_at = 0
+        # 페이드 한 번마다 늘어나는 번호와, 작업 스레드가 만드는 중인 배경 한 장
+        # ``(번호, 크기, t, future)`` 입니다.
+        self._fade_id, self._frame = 0, None
         self._palette = sky.blend_palette(_now_hour())
         self._sky_key, self._accent = "clear", None
         self._bake_key, self._wanted, self._future = None, None, None
@@ -146,7 +149,7 @@ class WallpaperView:
         self._draw_errors = RepeatedLog(60.0)
         self._bar_parked = [False] * SPECTRUM_BARS
         self._levels = [0.] * BARS
-        self._track_version = self._weather_version = -1
+        self._track_version, self._weather_key = -1, None
         self._last_second = None
         self._clock_blink_on = True
         self._clock_blink_ink = {}
@@ -166,8 +169,11 @@ class WallpaperView:
         self._controls_at, self._controls_visible, self._hovered = 0, False, None
         self._mode = "wall"
         self._rec_since = 0.0
+        self._reduce_motion = bool(settings.get("reduce_motion", False))
+        self._show_audio_bars = bool(settings.get("show_audio_bars", True))
         self._build()
         self._place()
+        self._apply_wall_motion()
 
     @property
     def scale_x(self):
@@ -300,6 +306,10 @@ class WallpaperView:
                                                 WALL_MONO_FAMILIES), "#5a6478",
                                      text=version.label(), anchor="e")
         self.github_item = c.create_image(0, 0, anchor="e")
+        # 감시 폴더를 찾지 못하거나 읽지 못할 때 GitHub 아이콘 왼쪽에 적는
+        # 경고입니다. 녹화 화면은 맨 아래 줄 맨 앞에 적으므로 월페이퍼에서만 보입니다.
+        self.warning_item = self._text(self._font("warning", -18), WALL_INK, anchor="e")
+        self._warning_text = ""
         self._tag_wallonly()
         self.tooltip = self._text(self._font("tooltip", -13), WALL_INK_2,
                                   anchor="e", tag="controls")
@@ -331,7 +341,8 @@ class WallpaperView:
                      self.desc_item, self.meta_item,
                      self.meta2_item, self.moon_item, self.cover_mat,
                      self.record_center, self.cover_item, self.play_label,
-                     self.title_item, self.title_shadow, self.album_item):
+                     self.title_item, self.title_shadow, self.album_item,
+                     self.warning_item):
             c.addtag_withtag("wallonly", item)
         for group in (self.bar_items, self.bar_glows, self.reflection_items,
                       self.record_items, self.colon_dots, self.colon_shadows,
@@ -634,6 +645,30 @@ class WallpaperView:
         text = self.canvas.itemcget(self.status_ver, "text")
         left = right - self._fonts["statusver"][0].measure(text)
         self.canvas.coords(self.github_item, left - 8 * self.scale, y)
+        self._place_warning(left - 16 * self.scale - size, y)
+
+    def _place_warning(self, right=None, y=None):
+        """경고를 GitHub 아이콘 왼쪽에 붙입니다.
+
+        960x640 에서 커버 아래 끝은 592, 이 줄의 글자 상자는 592~612 라서 왼쪽
+        끝에 두면 커버에 붙습니다. 그래서 버전과 같은 줄 오른쪽에 두고, 곡 이름이
+        시작하는 자리(``_track_x``)를 넘으면 뒤를 줄입니다.
+        """
+        if right is None:
+            box = self.canvas.bbox(self.github_item)
+            right = (box[0] if box else self.width - 60 * self.scale_x) - 8 * self.scale
+            y = self.canvas.coords(self.status_ver)[1]
+        room = int(right - getattr(self, "_track_x", 60 * self.scale_x))
+        font = self._fonts["warning"][0]
+        text = fit_text(self._warning_text, font, room) if self._warning_text and room > 0 else ""
+        self.canvas.itemconfigure(self.warning_item, text=text)
+        self.canvas.coords(self.warning_item, right, y)
+
+    def set_warning(self, text):
+        """감시 폴더 경고를 적습니다. 빈 문자열이면 지웁니다."""
+        if text != self._warning_text:
+            self._warning_text = text
+            self._place_warning()
 
     def _hit_github(self, x, y):
         box = self.canvas.bbox(self.github_item)
@@ -667,6 +702,7 @@ class WallpaperView:
             # ``wallonly`` 가 방금 모두 되살렸으므로, 커버가 있을 때 감춰 두던
             # 받침을 다시 감춥니다.
             self._show_cover_backdrop()
+            self._apply_wall_motion()
             if self._bg_pixels is not None:
                 self.atmosphere.configure(self.width, self.height, self._palette,
                                           self._sky_key, self._bg_pixels,
@@ -701,7 +737,7 @@ class WallpaperView:
         새 스레드로 바뀌면 판을 다시 읽도록 버전을 되돌립니다.
         """
         self.audio, self.nowplaying, self.weather = audio, nowplaying, weather
-        self._track_version = self._weather_version = -1
+        self._track_version, self._weather_key = -1, None
         self._data_at = 0
         if audio is None:
             self._levels = [0.] * BARS
@@ -713,7 +749,7 @@ class WallpaperView:
             return
         self.audio, self.nowplaying, self.weather = audio, nowplaying, weather
         # 제공자 인스턴스가 녹화 전환마다 바뀌므로 버전도 다시 읽습니다.
-        self._track_version = self._weather_version = -1
+        self._track_version, self._weather_key = -1, None
         self._levels = [0.] * BARS
         self._last_second = None
         self._data_at = 0
@@ -751,7 +787,7 @@ class WallpaperView:
         self._github_image, self._github_size = None, None
         self._moon_slot = None
         self._bg_pixels = self._fade_source = self._fade_target = None
-        self._cover_data = self._wanted = self._future = None
+        self._cover_data = self._wanted = self._future = self._frame = None
         self._cover_side = None
         self.canvas.destroy()
 
@@ -814,23 +850,46 @@ class WallpaperView:
                 self.canvas.itemconfigure(self.phase_item, text=palette["label"])
                 self._fade_source, self._fade_target = self._bg_pixels, pixels
                 self._fade_at, self._paint_at = now, 0
+                self._fade_id += 1
                 self.atmosphere.configure(self.width, self.height, palette,
                                           self._sky_key, pixels, now)
             elif key != self._bake_key:
                 self._submit_sky()
-        if self._fade_target is None:
+        self._show_frame()
+        if self._fade_target is None or self._frame is not None:
             return
         # 대형 화면에서는 전체 화면 이미지 교체 빈도를 줄입니다.
         interval = .14 if self.width * self.height <= 2200000 else .32
         if now - self._paint_at < interval:
             return
         self._paint_at = now
-        t = min(1, (now - self._fade_at) / 1.8) if self._fade_source else 1
+        t = (min(1, (now - self._fade_at) / 1.8)
+             if self._fade_source and not self._reduce_motion else 1)
         eased = t * t * (3 - 2 * t)
-        pixels = (sky.interpolate(self._fade_source, self._fade_target, eased)
-                  if t < 1 else self._fade_target)
-        ppm = imaging.upscale_rgb(pixels, sky.SMALL_W, sky.SMALL_H,
-                                  self.width, self.height)
+        # 두 장면을 섞고 창 크기로 늘리는 일은 작업 스레드가 합니다. 4K 에서는
+        # 한 장에 100ms 가 넘어, 메인 스레드에서 하면 그동안 입력이 멈춥니다.
+        # Tk 이미지는 메인 스레드에서만 만들므로 :meth:`_show_frame` 이 받습니다.
+        size = (self.width, self.height)
+        self._frame = (self._fade_id, size, t, self._executor.submit(
+            _fade_frame, self._fade_source if t < 1 else None,
+            self._fade_target, eased, size))
+
+    def _show_frame(self):
+        """작업 스레드가 다 만든 배경 한 장을 올립니다.
+
+        만드는 사이 창 크기나 장면이 바뀌었으면 버리고 다음 차례에 새로 만듭니다.
+        """
+        if self._frame is None or not self._frame[3].done():
+            return
+        fade, size, t, future = self._frame
+        self._frame = None
+        try:
+            pixels, ppm = future.result()
+        except Exception as exc:
+            log("[월페이퍼] 배경을 바꾸지 못했습니다: %s" % exc)
+            return
+        if fade != self._fade_id or size != (self.width, self.height):
+            return
         if ppm is not None:
             new = tk.PhotoImage(master=self.parent, data=ppm, format="ppm")
             old, self._bg_image = self._bg_image, new
@@ -838,7 +897,8 @@ class WallpaperView:
             _drop_image(self.parent, old)
             self._bg_pixels = pixels
             self.atmosphere.pixels = pixels
-            self._paint_spectrum()
+            if self._show_audio_bars:
+                self._paint_spectrum()
         if t >= 1:
             self._fade_source = self._fade_target = None
 
@@ -903,9 +963,11 @@ class WallpaperView:
                     self._bake_sky()
                 self._after_id = self.parent.after(self.period, self._tick)
                 return
-            self._update_bars(now, dt)
-            self.atmosphere.update(now)
-            self._animate_weather(now)
+            if self._show_audio_bars:
+                self._update_bars(now, dt)
+            if not self._reduce_motion:
+                self.atmosphere.update(now)
+                self._animate_weather(now)
             self._update_clock()
             if now - self._data_at >= .5:
                 self._data_at = now
@@ -914,12 +976,14 @@ class WallpaperView:
             if now - self._baked_at > 30:
                 self._bake_sky()
             self._poll_sky(now)
-            self._animate_track(now)
-            self._animate_title(now)
+            if not self._reduce_motion:
+                self._animate_track(now)
+                self._animate_title(now)
         except Exception as exc:
             self._draw_errors.log("[월페이퍼] 그리다가 걸렸습니다: %s" % exc)
         elapsed = (time.perf_counter() - now) * 1000
-        self._after_id = self.parent.after(max(1, self.period - round(elapsed)), self._tick)
+        period = max(100, self.period) if self._reduce_motion and not self._show_audio_bars else self.period
+        self._after_id = self.parent.after(max(1, period - round(elapsed)), self._tick)
 
     def _update_clock(self):
         now = system_time.now()
@@ -948,6 +1012,14 @@ class WallpaperView:
         같은 인스턴스를 껐다 켤 뿐 새로 만들지는 않기 때문입니다.
         """
         self.settings = dict(settings)
+        reduce_motion = bool(settings.get("reduce_motion", False))
+        show_bars = bool(settings.get("show_audio_bars", True))
+        if (reduce_motion, show_bars) != (self._reduce_motion, self._show_audio_bars):
+            self._reduce_motion, self._show_audio_bars = reduce_motion, show_bars
+            self._apply_wall_motion()
+            self._fit_track()
+            if show_bars and self._bg_pixels is not None:
+                self._paint_spectrum()
         self.fps = max(12, min(40, int(settings.get("wallpaper_fps", 30))))
         self.period = round(1000 / self.fps)
         city = str(settings.get("city") or "")
@@ -958,6 +1030,22 @@ class WallpaperView:
         now = system_time.localtime()
         self._set_clock_time(now.tm_hour, now.tm_min)
 
+    def _apply_wall_motion(self):
+        if self._mode != "wall":
+            return
+        c = self.canvas
+        state = "normal" if self._show_audio_bars else "hidden"
+        for item in (*self.bar_items, *self.bar_glows, *self.reflection_items):
+            c.itemconfigure(item, state=state)
+        if self._reduce_motion:
+            c.itemconfigure("atmosphere", state="hidden")
+            c.coords(self.wicon_item, *self._weather_center)
+            for item in self.weather_sparks:
+                c.itemconfigure(item, state="hidden")
+            self._track_fade = None
+            c.itemconfigure(self.title_item, fill=WALL_INK)
+            c.itemconfigure(self.album_item, fill=WALL_INK_3)
+
     def refresh_language(self):
         """환경설정에서 쓰는 말을 바꾸면 적어 둔 글자를 새 말로 갈아 끼웁니다.
 
@@ -965,7 +1053,7 @@ class WallpaperView:
         기다리게 두면 날씨는 한 시간 뒤에야 바뀌기 때문입니다.
         """
         self._last_second = None
-        self._track_version = self._weather_version = -1
+        self._track_version, self._weather_key = -1, None
         self._update_clock()
         self._apply_track(force=True)
         self._apply_weather(force=True)
@@ -1023,6 +1111,14 @@ class WallpaperView:
             self._track_text[1], self._fonts["album"][0], int(self._track_width)))
         font = self._fonts["title"][0]
         raw = self._track_text[0]
+        if self._reduce_motion:
+            text = fit_text(raw, font, int(self._track_width))
+            self._title_over = 0
+            self._title_off = None
+            for item, offset in ((self.title_item, 0), (self.title_shadow, self.scale)):
+                self.canvas.itemconfigure(item, text=text)
+                self.canvas.coords(item, self._track_x + offset, self._title_y + offset)
+            return
         self._title_over = max(0, font.measure(raw) - int(self._track_width))
         self._title_at, self._title_off = time.perf_counter(), None
         self._draw_title(0)
@@ -1097,7 +1193,7 @@ class WallpaperView:
         if accent != self._accent:
             self._accent = accent
             self._bake_sky()
-        if changed and not first and not force:
+        if changed and not first and not force and not self._reduce_motion:
             self._track_fade = time.perf_counter()
 
     def _animate_track(self, now):
@@ -1142,28 +1238,37 @@ class WallpaperView:
             self.canvas.itemconfigure(item, state=state)
 
     def _apply_weather(self, force=False):
+        """날씨를 적습니다. 값이나 상태, 오래된 정도가 바뀔 때만 다시 그립니다.
+
+        달은 날씨와 상관없이 늘 보입니다. 위상은 날짜만으로 셈하므로 조회에
+        실패해도 그릴 수 있습니다.
+        """
         provider = self.weather
         # 이름을 ``version`` 으로 두면 모듈 :mod:`component.version` 을 가립니다.
         revision = provider.version if provider else 0
-        if not force and revision == self._weather_version:
-            return
-        self._weather_version = revision
         current = provider.current if provider else None
-        if current is None or not current.ok or current.temp is None:
+        state, age = weather.condition(
+            current, getattr(provider, "failures", 0) if provider else 0)
+        note = _age_text(age) if state == "stale" else ""
+        key = (revision, state, note)
+        if not force and key == self._weather_key:
+            return
+        self._weather_key = key
+        if state not in ("ok", "stale"):
             self.canvas.itemconfigure(self.temp_item, text="—")
             self.canvas.itemconfigure(self.deg_item, fill=DEG_WARM)
             self._place_temp()
             self._place_weather_icon()
-            self.canvas.itemconfigure(self.desc_item, text=tr(
-                "날씨 연결 중" if revision == 0 else "날씨 정보 없음"))
+            self._set_desc(tr("날씨 연결 실패" if state == "failed"
+                              else "날씨 연결 중"))
             self.canvas.itemconfigure(self.meta_item, text="")
             self.canvas.itemconfigure(self.meta2_item, text="")
+            self._place_moon()
             self.canvas.itemconfigure(self.wicon_item, image="")
             _drop_image(self.parent, self._wicon_image)
             self._wicon_image = None
             self._weather_icon_key = None
             self._weather_motion = ""
-            self.canvas.itemconfigure(self.moon_item, state="hidden")
             if self._sky_key != "clear":
                 self._sky_key = "clear"
                 self._bake_sky()
@@ -1187,7 +1292,10 @@ class WallpaperView:
             self.deg_item, fill=DEG_COLD if round(current.temp) < 0 else DEG_WARM)
         self._place_temp()
         self._place_weather_icon()
-        self.canvas.itemconfigure(self.desc_item, text=tr(current.text))
+        # 하늘 상태를 모르는 응답이면 그 자리를 비웁니다. 오래된 값이면 몇 시간
+        # 전 날씨인지 뒤에 붙입니다.
+        self._set_desc(tr(current.text) if current.code in weather.WMO else "",
+                       note)
         high = []
         if current.tmax is not None:
             high.append(tr("최고 %d°") % round(current.tmax))
@@ -1201,22 +1309,39 @@ class WallpaperView:
             low.append(tr("강수 %d%%") % chance)
         self.canvas.itemconfigure(self.meta_item, text="   ·   ".join(high))
         self.canvas.itemconfigure(self.meta2_item, text="   ·   ".join(low))
-        self.canvas.itemconfigure(self.moon_item, state="normal")
         self._place_moon()
         self._set_weather_icon(current)
         if current.sky != self._sky_key:
             self._sky_key = current.sky
             self._bake_sky()
 
+    def _set_desc(self, text, note=""):
+        """날씨 설명을 시계와 부딪히지 않는 폭에 맞춰 적습니다.
+
+        설명 줄은 초와 같은 높이에 있어서, 아이콘이 가장 왼쪽으로 갔을 때의 왼쪽
+        끝을 넘으면 초와 겹칩니다. 오래된 값이라는 표시(``note``)가 붙어 넘치면
+        그 표시는 지키고 하늘 상태 쪽을 줄입니다.
+        """
+        font = self._fonts["desc"][0]
+        right = self.width - 60 * self.scale_x
+        room = right - (self._weather_limit_x - WICON_SIZE * self.scale / 2)
+        tail = (" · " + note) if note and text else note
+        self.canvas.itemconfigure(self.desc_item, text=fit_text(
+            text, font, int(room - font.measure(tail))) + tail)
+
     def _place_moon(self):
         """보조 정보 두 줄 왼쪽에 오늘 달을 놓습니다.
 
         글자 길이에 따라 두 줄의 왼쪽 끝이 달라지므로 실제로 재서 맞춥니다.
-        그림 자체는 자정과 정오가 지날 때만 다시 굽습니다.
+        날씨를 받지 못해 두 줄이 비면 오른쪽 끝에 맞춥니다. 그림 자체는 자정과
+        정오가 지날 때만 다시 굽습니다.
         """
         c, s, sy = self.canvas, self.scale, self.scale_y
-        boxes = [b for b in (c.bbox(self.meta_item), c.bbox(self.meta2_item)) if b]
-        if not boxes:
+        lines = [item for item in (self.meta_item, self.meta2_item)
+                 if c.itemcget(item, "text")]
+        boxes = [box for box in map(c.bbox, lines) if box]
+        if lines and not boxes:
+            # 녹화 화면에서는 감춰져 있어 잴 수 없습니다. 돌아오면 다시 놓습니다.
             return
         size = max(12, round(MOON_SIZE * s))
         phase = weather.moon_phase()
@@ -1236,8 +1361,9 @@ class WallpaperView:
                 self._moon_image = None
                 c.itemconfigure(self.moon_item, image="")
             _drop_image(self.parent, old)
-        cx = min(b[0] for b in boxes) - 26 * s - size / 2
-        c.coords(self.moon_item, cx, MOON_Y * sy + self._weather_shift)
+        left = (min(box[0] for box in boxes) - 26 * s if boxes
+                else self.width - 60 * self.scale_x)
+        c.coords(self.moon_item, left - size / 2, MOON_Y * sy + self._weather_shift)
 
     def _set_weather_icon(self, current):
         size = max(1, round(WICON_SIZE * self.scale))
@@ -1298,6 +1424,9 @@ class WallpaperView:
         return None
 
     def _hit_clock(self, x, y):
+        # 녹화 화면에서는 시계가 숨어 있으므로 그 자리를 눌러도 12/24 시간을 바꾸지 않습니다.
+        if self._mode != "wall":
+            return False
         left, top, right, bottom = self._clock_box
         return left <= x <= right and top <= y <= bottom
 
@@ -1330,7 +1459,8 @@ class WallpaperView:
             self._pressed_clock = None
             webbrowser.open(PROJECT_URL)
             return "break"
-        hit = self._hit_control(event.x, event.y)
+        # 숨어 있는 버튼 자리는 누르지 않은 것으로 봅니다. 그 자리를 잡아 창을 끌 수 있습니다.
+        hit = self._hit_control(event.x, event.y) if self._controls_visible else None
         self._pressed_control = hit is not None
         if hit:
             action = self.actions.get(hit)
@@ -1370,6 +1500,17 @@ def _cut_to(text, font, room):
         else:
             high = mid - 1
     return low
+
+
+def _fade_frame(source, target, eased, size):
+    """배경 작업 스레드에서 두 장면을 섞고 창 크기의 PPM 으로 늘립니다."""
+    pixels = sky.interpolate(source, target, eased) if source is not None else target
+    return pixels, imaging.upscale_rgb(pixels, sky.SMALL_W, sky.SMALL_H, *size)
+
+
+def _age_text(age):
+    """오래된 날씨가 몇 시간 전 값인지 적습니다."""
+    return tr("%d시간 전") % max(1, int(age // 3600))
 
 
 def _moon_slot(now=None):

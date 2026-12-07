@@ -41,6 +41,10 @@ DEFAULT_CONFIG = {
     # 시계를 24시간으로 볼지 정합니다. 월페이퍼의 시계를 누르면 바뀌고,
     # 12시간으로 두면 날짜 줄 아래에 AM/PM 이 함께 나옵니다.
     "clock_24h": True,
+    "reduce_motion": False,
+    "show_audio_bars": True,
+    # 녹화 볼륨의 여유 공간이 이 값 미만이면 경고합니다. 0 은 끔입니다.
+    "disk_warning_gib": 10,
 }
 
 # 월페이퍼 화면을 다시 그리는 빠르기입니다. 기본값으로 충분하므로 설정
@@ -49,6 +53,25 @@ WALLPAPER_FPS_DEFAULT = 30
 
 # 기본 파일에는 넣지 않지만, 직접 적어 두면 읽어 쓰는 값들입니다.
 ADVANCED_KEYS = ("patterns", "recursive", "wallpaper_fps", "verbose_log")
+
+# 숫자 설정이 가질 수 있는 범위입니다. config.json·명령줄·환경설정 창이 함께
+# 씁니다. 파일과 명령줄의 값은 범위 끝으로 맞추고, 환경설정 창은 저장을
+# 막습니다. 위쪽 끝이 없으면 interval 1e99 같은 값이 조립은 통과한 뒤 감시
+# 스레드의 대기에서 OverflowError 를 냅니다. 크기는 바이트입니다.
+LIMITS = {
+    "interval": (0.2, 60.0),
+    "stall": (1.0, 3600.0),
+    "min_size": (0, 1 << 40),
+    "min_growth": (1, 1 << 40),
+    "monitor": (-1, 63),
+    "wallpaper_fps": (12, 40),
+    "disk_warning_gib": (0, 10240),
+}
+# 좌표는 끝으로 맞추면 엉뚱한 곳이 되므로 벗어나면 기본값(서울)을 씁니다.
+COORDINATE_LIMITS = {"latitude": 90.0, "longitude": 180.0}
+# 참·거짓 자리에 글자로 적어도 뜻대로 읽습니다. bool("false") 는 True 입니다.
+TRUE_WORDS = ("true", "1", "yes", "on")
+FALSE_WORDS = ("false", "0", "no", "off")
 
 # 녹화 프로그램마다 (설정 안의 폴더 목록 키, config.json 키, 녹화 화면에 적는
 # 짧은 이름, 환경설정에 적는 이름) 입니다. ShadowPlay 는 게임마다 하위 폴더를
@@ -60,6 +83,12 @@ RECORDERS = (
     ("avermedia_dirs", "avermedia_dir", "AVerMedia", "AVerMedia Streaming Center"),
     ("veyra_dirs", "veyra_dir", "Veyra", "Veyra"),
 )
+
+# 감시자에 넘기는 설정입니다(watcher.make_watcher). 이 값이 바뀔 때만 감시를
+# 다시 시작합니다. 항상 위·모니터·말·도시 같은 표시 설정은 감시와 상관없습니다.
+WATCH_KEYS = ("dirs", "avermedia_dirs", "veyra_dirs", "outdirs", "patterns",
+              "interval", "stall", "min_size", "min_growth", "recursive", "beep",
+              "fast_detect")
 
 
 def watch_dirs(settings):
@@ -186,9 +215,39 @@ def as_list(value):
     return list(value)
 
 
+def text_list(value, key):
+    """경로·확장자 설정을 글자 목록으로 읽습니다.
+
+    하나는 문자열, 여럿은 문자열 배열로 적어 온 형식을 그대로 받습니다. 그 밖의
+    값이나 배열 안의 문자열이 아닌 원소는 건너뛰고 기록을 남깁니다. 잘못 적은
+    값 하나 때문에 앱이 창도 띄우지 못하고 끝나지 않게 하려는 것입니다.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        log("[설정] %s 값이 문자열이나 문자열 배열이 아니어서 건너뜁니다" % key)
+        return []
+    kept = [item for item in items if isinstance(item, str)]
+    if len(kept) != len(items):
+        log("[설정] %s 에서 문자열이 아닌 값 %d개를 건너뜁니다" % (key, len(items) - len(kept)))
+    return [item for item in kept if item.strip()]
+
+
 def normalize(paths):
-    return [os.path.abspath(os.path.expandvars(os.path.expanduser(p)))
-            for p in paths if p]
+    """경로를 절대 경로로 바꿉니다. 바꿀 수 없는 경로(빈 문자 등)는 건너뜁니다."""
+    found = []
+    for path in paths:
+        if not path:
+            continue
+        try:
+            found.append(os.path.abspath(os.path.expandvars(os.path.expanduser(path))))
+        except (TypeError, ValueError) as exc:
+            log("[설정] 쓸 수 없는 경로를 건너뜁니다: %r (%s)" % (path, exc))
+    return found
 
 
 def parse_args(argv):
@@ -231,6 +290,9 @@ def _number(convert, value, key, fallback):
     앱이 창도 띄우지 못하고 끝나기 때문입니다.
     """
     try:
+        # JSON 의 true 는 int 로도 읽히지만 숫자 자리에 쓴 참·거짓은 잘못 적은 값입니다.
+        if isinstance(value, bool):
+            raise ValueError(value)
         number = convert(value)
         if isinstance(number, float) and not math.isfinite(number):
             raise ValueError(value)
@@ -240,8 +302,47 @@ def _number(convert, value, key, fallback):
         return fallback
 
 
+def within(key, value):
+    """숫자 설정이 :data:`LIMITS` 의 범위 안인지 봅니다. 환경설정 창도 씁니다."""
+    low, high = LIMITS[key]
+    return low <= value <= high
+
+
+def clamp(key, value):
+    """파일·명령줄의 숫자를 :data:`LIMITS` 범위 끝으로 맞추고 기록을 남깁니다."""
+    low, high = LIMITS[key]
+    if within(key, value):
+        return value
+    log("[설정] %s 값이 범위(%s~%s)를 벗어나 맞췄습니다" % (key, low, high))
+    return type(value)(max(low, min(high, value)))
+
+
+def flag(value, key, fallback):
+    """참·거짓 설정을 읽습니다. 알아볼 수 없으면 기본값을 쓰고 기록을 남깁니다.
+
+    ``"false"`` 처럼 글자로 적은 값을 그대로 bool() 하면 True 가 되어, 꺼 둔
+    알림음이 켜집니다. 참·거짓, 0·1, :data:`TRUE_WORDS`·:data:`FALSE_WORDS` 만 받습니다.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in TRUE_WORDS:
+            return True
+        if word in FALSE_WORDS:
+            return False
+    log("[설정] %s 값이 올바르지 않아 기본값을 씁니다" % key)
+    return fallback
+
+
 def build_settings(cfg, args):
-    """config.json 위에 명령줄 인자를 덮어써서 최종 설정을 만듭니다."""
+    """config.json 위에 명령줄 인자를 덮어써서 최종 설정을 만듭니다.
+
+    값마다 형식과 범위를 확인하고, 잘못된 값은 기본값이나 범위 끝으로 바꾼 뒤
+    기록을 남깁니다. 설정 파일 하나가 잘못되어도 앱은 시작해야 합니다.
+    """
 
     def pick(arg_value, key, fallback):
         if arg_value is not None:
@@ -252,43 +353,65 @@ def build_settings(cfg, args):
     def number(convert, arg_value, key, fallback):
         return _number(convert, pick(arg_value, key, fallback), key, fallback)
 
-    # 0.0 도 올바른 좌표이므로 값이 없을 때만 서울 좌표를 씁니다.
-    latitude = number(float, None, "latitude", 37.5665)
-    longitude = number(float, None, "longitude", 126.9780)
+    def bounded(convert, arg_value, key, fallback):
+        return clamp(key, number(convert, arg_value, key, fallback))
 
-    patterns = tuple(p.lower() for p in (args.pattern
-                                         or as_list(cfg.get("patterns"))) if p)
+    def switch(arg_value, key, fallback):
+        return flag(pick(arg_value, key, fallback), key, fallback)
+
+    def coordinate(key, fallback):
+        # 0.0 도 올바른 좌표이므로 값이 없거나 잘못되었을 때만 서울 좌표를 씁니다.
+        value = number(float, None, key, fallback)
+        if abs(value) > COORDINATE_LIMITS[key]:
+            log("[설정] %s 값이 범위를 벗어나 기본값을 씁니다" % key)
+            return fallback
+        return value
+
+    def paths(arg_value, key):
+        return normalize(arg_value or text_list(cfg.get(key), key))
+
+    latitude = coordinate("latitude", 37.5665)
+    longitude = coordinate("longitude", 126.9780)
+    city = cfg.get("city")
+    if city is not None and not isinstance(city, str):
+        log("[설정] city 값이 문자열이 아니어서 좌표로 찾습니다")
+        city = ""
+
+    patterns = tuple(p.strip().lower() for p in (
+        args.pattern or text_list(cfg.get("patterns"), "patterns")) if p.strip())
+    # 0 은 「기본 빠르기」로 읽어 온 값이라 범위 끝(12)이 아니라 기본값을 씁니다.
+    fps = number(int, None, "wallpaper_fps", WALLPAPER_FPS_DEFAULT) or WALLPAPER_FPS_DEFAULT
     return {
-        "dirs": normalize(args.dir or as_list(cfg.get("dir"))),
-        "avermedia_dirs": normalize(as_list(cfg.get("avermedia_dir"))),
-        "veyra_dirs": normalize(as_list(cfg.get("veyra_dir"))),
-        "outdirs": normalize(args.outdir or as_list(cfg.get("outdir"))),
+        "dirs": paths(args.dir, "dir"),
+        "avermedia_dirs": paths(None, "avermedia_dir"),
+        "veyra_dirs": paths(None, "veyra_dir"),
+        "outdirs": paths(args.outdir, "outdir"),
         "patterns": patterns or DEFAULT_PATTERNS,
-        "interval": max(0.2, number(float, args.interval, "interval", 0.5)),
-        "stall": max(1.0, number(float, args.stall, "stall", 8.0)),
-        "min_size": number(int, args.min_size, "min_size", 1024 * 1024),
-        "min_growth": number(int, args.min_growth, "min_growth", 256 * 1024),
-        "recursive": bool(cfg.get("recursive", True)) and not args.no_recursive,
-        "beep": bool(pick(args.beep, "beep", False)),
-        "fast_detect": bool(pick(args.fast_detect, "fast_detect", True)),
-        "topmost": bool(pick(args.topmost, "topmost", False)),
+        "interval": bounded(float, args.interval, "interval", 0.5),
+        "stall": bounded(float, args.stall, "stall", 8.0),
+        "min_size": bounded(int, args.min_size, "min_size", 1024 * 1024),
+        "min_growth": bounded(int, args.min_growth, "min_growth", 256 * 1024),
+        "recursive": switch(None, "recursive", True) and not args.no_recursive,
+        "beep": switch(args.beep, "beep", False),
+        "fast_detect": switch(args.fast_detect, "fast_detect", True),
+        "topmost": switch(args.topmost, "topmost", False),
         "borderless": True,
-        "monitor": number(int, args.monitor, "monitor", -1),
+        "monitor": bounded(int, args.monitor, "monitor", -1),
         "latitude": latitude,
         "longitude": longitude,
         # 화면에 쓰는 말입니다. 여기에서 정해 두면 뒤에 만드는 창들이 모두
-        # 같은 말로 나옵니다.
+        # 같은 말로 나옵니다. 모르는 값은 set_language 가 한국어로 둡니다.
         "language": i18n.set_language(cfg.get("language", i18n.DEFAULT)),
-        "clock_24h": bool(cfg.get("clock_24h", True)),
+        "clock_24h": switch(None, "clock_24h", True),
+        "reduce_motion": switch(None, "reduce_motion", False),
+        "show_audio_bars": switch(None, "show_audio_bars", True),
+        "disk_warning_gib": bounded(int, None, "disk_warning_gib", 10),
         # 화면에 적는 이름입니다. 예전 설정 파일에는 없으므로, 비어 있으면
         # 좌표에 맞는 도시를 목록에서 찾아 채웁니다.
-        "city": str(cfg.get("city") or "").strip() or nearest_city_name(
-            latitude, longitude),
+        "city": (city or "").strip() or nearest_city_name(latitude, longitude),
         # monitor.log 에 자세한 기록까지 남길지 정합니다. 문제를 찾을 때만 켭니다.
-        "verbose_log": bool(cfg.get("verbose_log", False)),
-        "wallpaper_fps": max(12, min(40, number(
-            int, None, "wallpaper_fps", WALLPAPER_FPS_DEFAULT)
-            or WALLPAPER_FPS_DEFAULT)),
+        "verbose_log": switch(None, "verbose_log", False),
+        "wallpaper_fps": clamp("wallpaper_fps", fps),
     }
 
 
@@ -317,4 +440,6 @@ def settings_to_config(settings):
         "longitude": settings["longitude"],
         "language": settings.get("language", i18n.DEFAULT),
         "clock_24h": bool(settings.get("clock_24h", True)),
+        "reduce_motion": bool(settings.get("reduce_motion", False)),
+        "show_audio_bars": bool(settings.get("show_audio_bars", True)),
     }

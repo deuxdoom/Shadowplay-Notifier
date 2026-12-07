@@ -35,6 +35,10 @@ MIN_SPAN_DB = 14.0
 REOPEN_MIN_SEC, REOPEN_MAX_SEC = 1.0, 10.0
 # 기본 출력 장치가 바뀌었는지 이 간격으로 확인합니다.
 DEVICE_CHECK_SEC = 2.0
+# 새 표본이 이만큼 오지 않으면 소리가 끊긴 것으로 봅니다. 루프백 캡처는 재생이
+# 멈추면 무음 패킷조차 보내지 않고 AUDCLNT_S_BUFFER_EMPTY 만 돌려줍니다. 패킷은
+# 10ms 남짓마다 오므로 이 정도면 재생 중에 잘못 끊기지 않습니다.
+STALE_SEC = 0.25
 
 ole32 = ctypes.windll.ole32
 
@@ -382,10 +386,14 @@ class AudioLevels(threading.Thread):
         period = 1.0 / self.fps
         next_at = time.perf_counter()
         check_at = next_at + DEVICE_CHECK_SEC
+        heard_at = next_at
+        fresh = False
 
         while not self.stop_event.is_set():
-            self._drain(capture, buf, channels, block, sample_kind,
-                        data_ptr, frames, flags, pos, qpc)
+            if self._drain(capture, buf, channels, block, sample_kind,
+                           data_ptr, frames, flags, pos, qpc):
+                heard_at = time.perf_counter()
+                fresh = True
             if not self.available:
                 # 패킷을 한 번 꺼내 본 뒤에야 장치가 살아 있다고 봅니다.
                 self.available = True
@@ -399,8 +407,18 @@ class AudioLevels(threading.Thread):
                 else:
                     detail("[소리] 시각화를 시작합니다 (%s)" % info)
             now = time.perf_counter()
-            if now >= next_at and len(buf) >= N_FFT:
+            if now >= next_at and now - heard_at > STALE_SEC:
+                # 끊긴 뒤에는 남은 표본을 버리고 막대를 내려놓습니다. 2.7.4 까지는
+                # 마지막 표본을 매번 다시 분석해 막대가 그 모양으로 굳었습니다.
+                # 다시 재생하면 새 표본만으로 분석을 이어 갑니다.
                 next_at = now + period
+                del buf[:]
+                self._settle()
+            elif now >= next_at and fresh and len(buf) >= N_FFT:
+                # 새 표본이 들어왔을 때만 분석합니다. 이미 본 표본을 다시 돌리면
+                # CPU 만 쓰고 막대는 같은 모양에 머뭅니다.
+                next_at = now + period
+                fresh = False
                 self._analyze(buf[-N_FFT:], edges, tilt)
             if now >= check_at:
                 check_at = now + DEVICE_CHECK_SEC
@@ -411,7 +429,12 @@ class AudioLevels(threading.Thread):
 
     def _drain(self, capture, buf, channels, block, sample_kind,
                data_ptr, frames, flags, pos, qpc):
-        """쌓인 패킷을 모두 꺼내 한 채널로 합칩니다."""
+        """쌓인 패킷을 모두 꺼내 한 채널로 합칩니다. 꺼낸 프레임 수를 돌려줍니다.
+
+        무음 표시가 붙은 패킷도 표본으로 셉니다. 재생은 이어지는데 조용한
+        것이므로 끊긴 것과 다릅니다.
+        """
+        total = 0
         while True:
             hr = _vcall(capture, 3, [POINTER(c_void_p), POINTER(c_uint32),
                                      POINTER(c_uint32), POINTER(c_uint64),
@@ -421,6 +444,7 @@ class AudioLevels(threading.Thread):
             if hr or not frames.value:
                 break
             count = frames.value
+            total += count
             if flags.value & AUDCLNT_BUFFERFLAGS_SILENT:
                 buf.extend([0.0] * count)
             else:
@@ -443,12 +467,17 @@ class AudioLevels(threading.Thread):
         # 버퍼가 무한정 자라지 않도록 최근 것만 남깁니다.
         if len(buf) > N_FFT * 6:
             del buf[:len(buf) - N_FFT * 2]
+        return total
+
+    def _settle(self):
+        """FFT 를 돌리지 않고 막대를 천천히 내립니다."""
+        self.silent = True
+        self.levels = [v - 0.06 if v > 0.06 else 0.0 for v in self.levels]
 
     def _analyze(self, chunk, edges, tilt):
         if max(chunk) < 1e-5 and min(chunk) > -1e-5:
             # 소리가 없으면 FFT 를 돌리지 않고 막대를 천천히 내립니다.
-            self.silent = True
-            self.levels = [v - 0.06 if v > 0.06 else 0.0 for v in self.levels]
+            self._settle()
             return
         self.silent = False
         # 막대가 쓰는 칸(첫 대역의 시작부터 마지막 대역의 끝까지)만 구합니다.

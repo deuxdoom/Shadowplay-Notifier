@@ -9,7 +9,6 @@
 """
 
 import math
-import tkinter as tk
 
 from . import sky
 from .i18n import phrase, tr
@@ -53,6 +52,8 @@ class RecordingLayer:
         self.width = self.scale = self.scale_x = self.scale_y = 1
         self._elapsed = None
         self._time_text = ("",) * 5
+        # 용량 숫자의 글꼴을 마지막으로 맞춘 (숫자, 오른쪽 끝, 기준 크기) 입니다.
+        self._size_fit = None
         self._build()
 
     # ------------------------------------------------------------ 구성
@@ -154,15 +155,47 @@ class RecordingLayer:
             prefix += text
 
     def _place_size_value(self):
-        """용량 숫자를 단위 왼쪽에 붙여 놓습니다."""
+        """용량 숫자를 단위 왼쪽에 놓고, 긴 타이머 옆에서 필요할 때만 줄입니다."""
+        c = self.canvas
         right = self.width - 60 * self.scale_x
-        try:
-            box = self.canvas.bbox(self.rec_unit)
-        except tk.TclError:
-            box = None
+        box = c.bbox(self.rec_unit)
         gap = 10 * self.scale
         edge = (box[0] - gap) if box else (right - 60 * self.scale)
-        self.canvas.coords(self.rec_size, edge, REC_BIG_Y * self.scale_y)
+        c.coords(self.rec_size, edge, REC_BIG_Y * self.scale_y)
+        font, base = self.fonts["recsize"]
+        size = min(-8, round(base * self.scale))
+        number = c.itemcget(self.rec_size, "text")
+        time_box = c.bbox(*self.time_items)
+        if not (time_box and number):
+            self._size_fit = None
+            if font.cget("size") != size:
+                font.configure(size=size)
+            return
+        room = edge - (time_box[2] + max(8, round(12 * self.scale)))
+        # 폭은 bbox 가 아니라 font.measure 로 잽니다. 이름 붙은 글꼴을 바꾼 결과는
+        # 캔버스 항목에 유휴 시점에야 반영되어, bbox 로 재면 줄어든 줄 모르고
+        # 최소 크기까지 내려갑니다(2.7.5 이전 초안).
+        key = (number, edge, size)
+        current = font.cget("size")
+        if key == self._size_fit:
+            # 타이머만 1초 늘었습니다. 숫자마다 폭이 달라 남는 폭이 몇 px 씩 흔들리므로
+            # 지금 크기가 맞으면 그대로 두고, 넘칠 때만 한 단계씩 줄입니다. 다시 키우지
+            # 않으므로 몇 번 줄고 나면 그 값 동안 글꼴을 다시 설정하지 않습니다.
+            size = current
+        else:
+            self._size_fit = key
+            # 지금 크기에서 잰 폭으로 목표 크기를 비례해 먼저 구합니다.
+            wide = font.measure(number) * size / current
+            if room <= 0:
+                size = -8
+            elif wide > room:
+                size = min(-8, int(size * room / wide))
+            if current != size:
+                font.configure(size=size)
+        # 비례 추정은 힌팅 때문에 1~2px 어긋날 수 있어 실제 폭으로 다듬습니다.
+        while font.measure(number) > room and size < -8:
+            size += 1
+            font.configure(size=size)
 
     # ------------------------------------------------------------ 내용
 
@@ -185,7 +218,8 @@ class RecordingLayer:
         c.itemconfigure(self.rec_folder,
                         text=fit_text(folder, self.fonts["recfolder"][0],
                                       int(self.width * 0.42)))
-        if elapsed != self._elapsed:
+        time_changed = elapsed != self._elapsed
+        if time_changed:
             hour, minute, second = elapsed.split(":")
             self._elapsed = elapsed
             self._time_text = (hour, ":", minute, ":", second)
@@ -195,9 +229,13 @@ class RecordingLayer:
                 c.itemconfigure(shadow, text=text)
             self._place_time()
         number, _, unit = size.partition(" ")
-        c.itemconfigure(self.rec_unit, text=unit)
-        c.itemconfigure(self.rec_size, text=number)
-        self._place_size_value()
+        size_changed = (c.itemcget(self.rec_unit, "text") != unit
+                        or c.itemcget(self.rec_size, "text") != number)
+        if size_changed:
+            c.itemconfigure(self.rec_unit, text=unit)
+            c.itemconfigure(self.rec_size, text=number)
+        if size_changed or time_changed:
+            self._place_size_value()
         c.itemconfigure(self.rec_rate, text=rate)
         c.itemconfigure(self.rec_grow, text=growth)
         c.itemconfigure(self.rec_file,

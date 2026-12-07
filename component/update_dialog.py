@@ -23,6 +23,21 @@ PHASES = {
     "restart": "새 버전 시작 확인", "rollback": "이전 버전 복구",
     "done": "업데이트 완료", "error": "업데이트를 완료하지 못했습니다",
     "cancelled": "업데이트 취소"}
+FINISHED = ("done", "error", "cancelled")
+
+
+def close_control(phase, cancel):
+    """진행 창의 닫기 버튼 글자와 누를 수 있는지를 정합니다.
+
+    취소할 수 있는지는 화면에 늦게 닿는 단계 이름이 아니라 ``cancel``
+    (:class:`updater.CancelGate`)이 정합니다. 다운로드가 끝나면 확인 단계가
+    화면에 표시되기 전에 들어온 입력도 같은 판정을 받습니다.
+    """
+    if phase in FINISHED:
+        return tr("닫기"), True
+    if cancel.is_set():
+        return tr("취소 중…"), False
+    return tr("취소"), cancel.cancellable()
 
 
 class UpdateWindow:
@@ -128,6 +143,8 @@ class UpdateController:
         self.generation = 0
         self.after_id = None
         self.helper = None
+        self.job = None
+        self.launching = False
         self.release = None
         self.checking = False
         self.startup_after_id = None
@@ -242,6 +259,11 @@ class UpdateController:
             self.view.action.configure(text=tr("릴리스 열기"),
                                        command=lambda: webbrowser.open(self.release.page))
             return
+        if win.update_active():
+            # 앞서 준비 시간을 넘긴 도우미가 뒤늦게 떠 있으면 그 창으로 보냅니다.
+            self.dismiss()
+            win.focus_update()
+            return
         self.view.action.configure(state="disabled")
         self.view.close_button.configure(state="disabled")
         self.view.result(tr("업데이트 준비"), tr("진행 창을 준비하고 있습니다."),
@@ -249,7 +271,11 @@ class UpdateController:
         # 20 MB EXE 복사도 Tk 스레드 밖에서 처리합니다.
         center = self.view.center
         release = self.release
+        # 요청마다 세대를 새로 매겨, 준비 시간을 넘긴 앞 요청의 늦은 응답이
+        # 이 요청의 도우미로 쓰이지 않게 합니다.
+        self.generation += 1
         generation = self.generation
+        self.helper = None
         self.launching = True
 
         def launch():
@@ -271,7 +297,9 @@ class UpdateController:
         if not self.view:
             return
         try:
-            _generation, kind, data = self.events.get_nowait()
+            generation, kind, data = self.events.get_nowait()
+            if generation != self.generation:
+                kind, data = None, None
         except queue.Empty:
             kind, data = None, None
         error = None
@@ -296,7 +324,7 @@ class UpdateController:
         self.after_id = self.root.after(100, self.wait_helper)
 
     def dismiss(self):
-        if getattr(self, "launching", False):
+        if self.launching:
             return
         self.generation += 1
         self.checking = False
@@ -346,20 +374,33 @@ def run_helper(plan_path):
         view.versions.configure(text=tr("새 버전  ") + release.tag)
         view.source.configure(text=tr("공식 GitHub 릴리스 · ") + release.tag)
         events = queue.Queue()
-        cancel = threading.Event()
+        cancel = updater.CancelGate()
         state = {"phase": "download"}
-        can_cancel = {"download", "verify"}
+
+        def show_control(phase):
+            text, active = close_control(phase, cancel)
+            view.close_button.configure(text=text, state="normal" if active else "disabled")
+            view.title_close.configure(fg=C_FG if active else C_MUTED)
+
+        def finish():
+            # 남은 예약(poll 등)을 지우고 닫아야 닫힌 창의 명령이 뒤늦게 불리지 않습니다.
+            for pending in root.tk.splitlist(root.tk.call("after", "info")):
+                root.after_cancel(pending)
+            root.destroy()
 
         def close():
-            if state["phase"] in can_cancel:
-                cancel.set()
-                view.close_button.configure(text=tr("취소 중…"), state="disabled")
-            elif state["phase"] in ("done", "error", "cancelled"):
-                root.destroy()
+            # 버튼·×·Esc·Alt+F4 가 모두 여기로 옵니다. 앱을 끄기 시작한 뒤에는
+            # cancel.cancel() 이 거절하므로 아무것도 하지 않습니다.
+            phase = state["phase"]
+            if phase in FINISHED:
+                finish()
+            elif cancel.cancel():
+                show_control(phase)
 
         root.protocol("WM_DELETE_WINDOW", close)
         view.request_close = close
-        view.close_button.configure(text=tr("취소"), command=close)
+        view.close_button.configure(command=close)
+        show_control("download")
 
         def report(phase, percent, detail):
             state["phase"] = phase
@@ -394,12 +435,9 @@ def run_helper(plan_path):
                     view.result(tr(PHASES[phase]), detail)
                 else:
                     view.phase(phase, percent, detail)
-                view.close_button.configure(
-                    text=tr("닫기") if phase in ("done", "error", "cancelled") else tr("취소"),
-                    state="normal" if phase in can_cancel | {"done", "error", "cancelled"} else "disabled")
-                view.title_close.configure(fg=C_FG if phase in can_cancel | {"done", "error", "cancelled"} else C_MUTED)
+                show_control(phase)
                 if phase == "done":
-                    root.after(1400, root.destroy)
+                    root.after(1400, finish)
                     return
             root.after(80, poll)
 

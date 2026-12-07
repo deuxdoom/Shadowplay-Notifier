@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 from .config import watch_dirs
 from .paths import log
-from .scan import being_written, human, hms, scan, sound
+from .scan import being_written, folder_state, human, hms, scan, sound
 
 
 @dataclass
@@ -37,6 +37,12 @@ class Watcher:
     _last_growth: float = 0.0
     _peak: int = 0
     _start_size: int = 0
+    # 화면과 기록에 보일 경과·마지막 증가는 단조 시계로 잽니다. Windows 시각을
+    # 되돌려도 「-1:59:50」처럼 거꾸로 가지 않습니다. 중단 판정은 tick() 의
+    # _last_growth 를 그대로 씁니다.
+    _started_mono: float = 0.0
+    _grown_mono: float = 0.0
+    _shown_peak: int = 0
 
     def emit(self, **event):
         if self.sink is not None:
@@ -49,12 +55,14 @@ class Watcher:
         self._last_growth = now
         self._peak = size
         self._start_size = size
+        self._started_mono = self._grown_mono = time.monotonic()
+        self._shown_peak = size
         log("녹화 시작 감지 -> %s" % path)
         self.emit(kind="start", path=path, size=size, at=now)
         sound("start", self.beep)
 
     def _stop(self, reason, final_name=""):
-        dur = time.time() - self._started_at
+        dur = time.monotonic() - self._started_mono
         path = self._active
         peak = self._peak
         log("녹화 종료 감지 (%s)  경과 %s / 용량 %s"
@@ -66,18 +74,25 @@ class Watcher:
         self._peak = 0
 
     def snapshot(self):
-        """현재 상태를 화면이 그대로 표시할 수 있는 형태로 만듭니다."""
-        now = time.time()
+        """현재 상태를 화면이 그대로 표시할 수 있는 형태로 만듭니다.
+
+        tick() 이 끝날 때마다 불리므로, 최고 크기가 바뀐 것을 여기에서 보고 마지막
+        증가 시각을 단조 시계로 적습니다. tick() 의 판정에는 손대지 않습니다.
+        """
+        now = time.monotonic()
         if not self._active:
             return {"kind": "state", "active": False}
-        elapsed = now - self._started_at
+        if self._peak != self._shown_peak:
+            self._shown_peak = self._peak
+            self._grown_mono = now
+        elapsed = now - self._started_mono
         grown = max(0, self._peak - self._start_size)
         mbps = None
         if elapsed >= 2.0 and grown > 0:
             mbps = grown * 8.0 / elapsed / 1000000.0
         return {"kind": "state", "active": True, "path": self._active,
                 "elapsed": elapsed, "size": self._peak, "mbps": mbps,
-                "since_growth": now - self._last_growth, "stall": self.stall}
+                "since_growth": now - self._grown_mono, "stall": self.stall}
 
     def tick(self):
         now = time.time()
@@ -143,8 +158,12 @@ class WatchThread(threading.Thread):
             # 화면이 쓰는 말로 옮길 수 있게 원문(reason)과 예외 문구를 나누어 보냅니다.
             w.emit(kind="error", reason="초기 스캔 실패", message=str(exc))
         while not self.stop_event.is_set():
+            # 없거나 끊긴 폴더와 읽을 권한이 없는 폴더를 나누어 알립니다. 판정은
+            # tick() 이 그대로 하고, 이것은 화면에 경고를 띄우는 데만 씁니다.
+            states = {d: folder_state(d) for d in w.dirs}
             w.emit(kind="health",
-                   missing=[d for d in w.dirs if not os.path.isdir(d)])
+                   missing=[d for d, state in states.items() if state == "missing"],
+                   denied=[d for d, state in states.items() if state == "denied"])
             try:
                 w.tick()
             except Exception as exc:
@@ -181,13 +200,25 @@ class WatchSupervisor:
 
         def current_sink(event):
             # 종료 중인 이전 감시자가 뒤늦게 낸 사건은 새 설정 화면에 섞지 않습니다.
+            # 이미 큐에 들어간 사건은 화면이 꺼낼 때 :meth:`is_current` 로 다시
+            # 거르므로 세대를 붙여 보냅니다.
             if generation == self.generation:
-                self.sink(event)
+                self.sink(dict(event, generation=generation))
 
         self.stop_event = threading.Event()
         self.thread = WatchThread(make_watcher(settings, current_sink),
                                   self.stop_event)
         self.thread.start()
+
+    def is_current(self, event):
+        """큐에서 꺼낸 사건이 지금 감시자가 낸 것인지 봅니다.
+
+        감시를 다시 시작하기 전에 큐에 들어간 옛 감시자의 시작·상태 사건이
+        남아 있으면, 화면이 옛 파일을 새 폴더 기준으로 적거나 세션을 잘못
+        셉니다. 세대가 없는 사건(감시자 밖에서 넣은 것)은 받습니다.
+        """
+        generation = event.get("generation")
+        return generation is None or generation == self.generation
 
     def stop(self, wait=0.0):
         self.generation += 1

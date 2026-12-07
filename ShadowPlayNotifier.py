@@ -18,6 +18,7 @@ from component import update_windows
 from component.update_dialog import UpdateController, run_helper
 from component.app import MonitorApp
 from component.config import build_settings, load_config, parse_args, watch_dirs
+from component.disk import DiskWatch
 from component.display import enable_dpi_awareness, window_position
 from component.paths import detail, install_excepthook, log, set_verbose
 from component.theme import C_BG, WIN_H, WIN_W
@@ -72,14 +73,14 @@ def main(argv=None):
     root.title(version.title())
     root.configure(bg=C_BG)
     root.resizable(False, False)
-    # 배율에 상관없이 960x640 안에서 같은 배치가 나오도록 고정합니다.
-    root.tk.call("tk", "scaling", 96.0 / 72.0)
-
-    place_window(root, settings)
+    # 글꼴은 모두 음수(픽셀)로 잡으므로 Tk 전역 배율을 바꾸지 않습니다.
+    # 프레임리스와 항상 위는 자리를 잡기 전에 겁니다. 나중에 걸면 창이 0,0 으로
+    # 돌아갈 수 있습니다.
     if settings["topmost"]:
         root.attributes("-topmost", True)
     if settings["borderless"]:
         root.overrideredirect(True)
+    place_window(root, settings)
 
     def tk_error(exc, value, tb):
         log("[UI 예외] " + "".join(
@@ -87,9 +88,11 @@ def main(argv=None):
 
     root.report_callback_exception = tk_error
 
-    app = MonitorApp(root, settings)
+    disks = DiskWatch()
+    app = MonitorApp(root, settings, disk_watch=disks)
     supervisor = WatchSupervisor(app.queue.put)
     app.settings_callback = supervisor.start
+    app.event_filter = supervisor.is_current
     tray = None
     closing = False
     updates = UpdateController(root, argv)
@@ -103,6 +106,7 @@ def main(argv=None):
         if tray is not None:
             tray.close()
         app.stop_event.set()
+        disks.stop()
         supervisor.stop(1.0)
         app.stop_wallpaper()
         try:
@@ -133,11 +137,13 @@ def main(argv=None):
     tray = TrayIcon(root, {
         "show": app.show_window,
         "settings": settings_from_tray,
+        "history": app.open_history,
         "startup": startup_from_tray,
         "update": updates.show,
         "github": lambda: webbrowser.open("https://github.com/deuxdoom/Shadowplay-Notifier"),
         "quit": close,
-    }, lambda: {"recording": app.recording}, startup.is_enabled)
+    }, lambda: {"recording": app.recording, "warning": app.warning_text()},
+        startup.is_enabled)
     root.protocol("WM_DELETE_WINDOW", hide)
     app.attach_close(hide)
     root.bind("<Control-q>", close)
@@ -152,6 +158,7 @@ def main(argv=None):
         root.after(300, grab_focus)
 
     supervisor.start(settings)
+    disks.start()
     updates.schedule_startup_check()
     updater.schedule_cleanup()
     app.add_log("[시작] 감시를 시작했습니다.", "", "감시를 시작했습니다")
@@ -163,6 +170,7 @@ def main(argv=None):
         updates.close()
         tray.close()
         app.stop_event.set()
+        disks.stop()
         supervisor.stop(1.0)
         app.stop_wallpaper()
         fonts.unload()

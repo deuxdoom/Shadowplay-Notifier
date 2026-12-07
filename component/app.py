@@ -16,18 +16,25 @@ from collections import deque
 
 from . import i18n, system_time, version
 from .audio import AudioLevels
-from .config import SHADOWPLAY, recorder_of, save_config, watch_dirs
-from .display import monitor_for_point, window_position
+from .config import SHADOWPLAY, WATCH_KEYS, recorder_of, save_config, watch_dirs
+from .disk import GIB
+from .display import (CHOSEN, center_in, choose_monitor, monitor_for_point,
+                      monitor_rects, window_position)
 from .i18n import tr
 from .nowplaying import NowPlaying
+from .recording_history import HISTORY_LIMIT, HistoryWindow, Recording
 from .recording_view import LOG_ROWS
 from .wallpaper import WallpaperView
 from .weather import WeatherWatch
-from .paths import log
+from .paths import detail, log
 from .scan import human, hms
 from .settings_dialog import SettingsDialog
-from .text import ellipsize, folder_label, relative_path
+from .text import folder_label, relative_path
 from .theme import WIN_H, WIN_W
+
+# 모니터 구성이 바뀌었는지 보는 간격(ms)입니다. 보조 화면을 끄고 켜거나, 게임이
+# 해상도를 바꾸거나, 절전에서 깨어나면 모니터 좌표가 달라집니다.
+SCREEN_CHECK_MS = 2000
 
 
 def _short_path(path):
@@ -39,7 +46,7 @@ def _short_path(path):
 
 
 class MonitorApp:
-    def __init__(self, root, settings):
+    def __init__(self, root, settings, disk_watch=None):
         self.root = root
         self.settings = dict(settings)
         # 지금 감시자가 쓰는 설정입니다. 녹화 중에 저장한 설정은 녹화가 끝나야
@@ -48,25 +55,43 @@ class MonitorApp:
         self.dirs = watch_dirs(settings)
         self.interval = settings["interval"]
         self.borderless = settings["borderless"]
+        self.disk_watch = disk_watch
+        self._low_disks = ()
+        self._configure_disk_watch()
         # 녹화 중인 파일이 든 감시 폴더입니다. 맨 아래 줄에 적습니다.
         self._active_root = ""
+        # 마지막으로 받은 녹화 값(state 사건)입니다. 녹화 화면으로 바뀌는 순간 채웁니다.
+        self._last_state = None
 
         self.close_callback = None
         self.hidden_to_tray = False
         self.settings_callback = None
+        # 큐에서 꺼낸 사건이 지금 감시자의 것인지 묻습니다. 진입점이
+        # WatchSupervisor.is_current 를 이어 줍니다.
+        self.event_filter = lambda event: True
         # 녹화 중에 저장한 설정입니다. 녹화가 끝나면 이것으로 감시를 다시 시작합니다.
         self._pending_watch = None
         self._settings_dialog = None
         self.fullscreen = False
         self.saved_rect = (0, 0, WIN_W, WIN_H)
+        # 채울 보조 화면이 사라져 앱이 전체화면을 풀었는지입니다. 그 화면이
+        # 돌아오면 다시 채웁니다. 사용자가 F11 로 바꾸면 지웁니다.
+        self._refill = False
+        # 마지막으로 맞춘 모니터 구성과, 바뀐 뒤 한 번 읽힌 구성입니다.
+        self._screens = monitor_rects()
+        self._screens_seen = None
         self.queue = queue.Queue()
         self.stop_event = threading.Event()
 
         self.recording = False
         self.session_count = 0
         self.log_rows = deque(maxlen=LOG_ROWS)
+        self.history = deque(maxlen=HISTORY_LIMIT)
+        self._history_window = None
         self.last_update = "--:--:--"
-        self.warning = ""
+        # (없거나 끊긴 폴더, 읽을 권한이 없는 폴더) 입니다. 경고 문구는 적을 때마다
+        # 지금 쓰는 말로 만들므로(:meth:`warning_text`) 폴더 목록으로 들고 있습니다.
+        self._folder_problems = ((), ())
         self._layout_size = None
 
         self.wallpaper = None
@@ -85,6 +110,7 @@ class MonitorApp:
         # 감시 스레드가 넣은 사건을 꺼내는 타이머입니다. 창을 닫을 때
         # stop_wallpaper() 가 멈춰야 지운 창에 타이머가 남지 않습니다.
         self._drain_after = self.root.after(100, self._drain)
+        self._screens_after = self.root.after(SCREEN_CHECK_MS, self._check_screens)
 
     # ------------------------------------------------------------ 창 상태
 
@@ -152,6 +178,7 @@ class MonitorApp:
         창이 올라가 있는 모니터의 좌표를 직접 구해서 맞춥니다.
         """
         target = not self.fullscreen
+        self._refill = False
         try:
             if target:
                 center_x = self.root.winfo_x() + self.root.winfo_width() // 2
@@ -166,12 +193,93 @@ class MonitorApp:
                 self._set_window_rect(*rect)
             else:
                 self.root.overrideredirect(self.borderless)
+                # 전체화면 동안 원래 자리의 모니터가 빠졌으면 설정한 모니터로 돌아갑니다.
+                left, top = self.saved_rect[:2]
+                if monitor_for_point(left + WIN_W // 2, top + WIN_H // 2) is None:
+                    spot = window_position(self.settings["monitor"])
+                    if spot is not None:
+                        self.saved_rect = (spot[0], spot[1], WIN_W, WIN_H)
                 self._set_window_rect(*self.saved_rect)
         except tk.TclError as exc:
             log("[표시] 전체화면 전환에 실패했습니다: %s" % exc)
             return "break"
         self.fullscreen = target
         return "break"
+
+    def _check_screens(self):
+        """모니터 구성이 바뀌면 :meth:`_follow_monitor` 로 창을 다시 놓습니다.
+
+        바뀌는 동안에는 좌표가 몇 번 더 흔들리므로, 같은 구성이 두 번 연달아
+        읽힐 때 한 번만 옮깁니다.
+        """
+        self._screens_after = None
+        try:
+            rects = monitor_rects()
+            if not rects or rects == self._screens:
+                self._screens_seen = None
+            elif rects != self._screens_seen:
+                self._screens_seen = rects
+            else:
+                detail("[표시] 모니터 구성이 바뀌었습니다: %s -> %s" % (self._screens, rects))
+                self._screens, self._screens_seen = rects, None
+                self._follow_monitor(rects)
+        except tk.TclError as exc:
+            log("[표시] 바뀐 모니터에 창을 다시 놓지 못했습니다: %s" % exc)
+        except Exception:
+            log("[UI 오류] " + traceback.format_exc().rstrip())
+        finally:
+            self._screens_after = self.root.after(SCREEN_CHECK_MS, self._check_screens)
+
+    def _follow_monitor(self, rects=None, moved=False):
+        """창을 설정한 모니터로 다시 놓습니다.
+
+        moved 는 환경설정에서 모니터를 바꿨다는 뜻이며, 그때는 언제나 옮깁니다.
+        모니터 구성이 바뀌었을 때는 다음 경우에만 옮깁니다.
+
+        - 창이 어느 모니터에도 없을 때(보조 화면 분리, 좌표 이동)
+        - 고른 모니터나 창 크기와 같은 패널이 (다시) 보이는데 창이 다른 화면에 있을 때
+
+        자동 선택이 주 모니터로 물러선 경우에는 사용자가 옮겨 둔 자리를 지킵니다.
+        전체화면은 그런 패널에서만 이어 갑니다. 채울 패널이 없으면 주 모니터를
+        덮지 않도록 전체화면을 풀고, 패널이 돌아오면 다시 채웁니다.
+        """
+        rects = monitor_rects() if rects is None else rects
+        if not rects:
+            return
+        number, reason = choose_monitor(self.settings["monitor"], rects)
+        target = rects[number]
+        panel = reason == CHOSEN or (target[2], target[3]) == (WIN_W, WIN_H)
+        spot = center_in(target)
+        if self.fullscreen:
+            current = (self.root.winfo_x(), self.root.winfo_y(),
+                       self.root.winfo_width(), self.root.winfo_height())
+            if not moved and current in rects and (current == target or not panel):
+                return
+            self.saved_rect = (spot[0], spot[1], WIN_W, WIN_H)
+            if panel:
+                self._set_window_rect(*target)
+                return
+            self.root.overrideredirect(self.borderless)
+            self.fullscreen = False
+            self._refill = True
+            self._set_window_rect(*self.saved_rect)
+            detail("[표시] 채울 보조 화면이 없어 전체화면을 풀었습니다.")
+            return
+        x = self.root.winfo_x() + WIN_W // 2
+        y = self.root.winfo_y() + WIN_H // 2
+        on = next((rect for rect in rects if rect[0] <= x < rect[0] + rect[2]
+                   and rect[1] <= y < rect[1] + rect[3]), None)
+        if not moved and on is not None and (on == target or not panel) and not (
+                self._refill and panel):
+            return
+        self.saved_rect = (spot[0], spot[1], WIN_W, WIN_H)
+        self._set_window_rect(*self.saved_rect)
+        if panel and self._refill:
+            self._refill = False
+            self.root.overrideredirect(True)
+            self._set_window_rect(*target)
+            self.fullscreen = True
+            detail("[표시] 보조 화면이 돌아와 다시 전체화면으로 채웠습니다.")
 
     # ------------------------------------------------------------ 환경설정
 
@@ -204,10 +312,9 @@ class MonitorApp:
             if settings["borderless"] != self.borderless and not self.fullscreen:
                 self.root.overrideredirect(settings["borderless"])
             self.borderless = settings["borderless"]
-            if settings["monitor"] != previous["monitor"] and not self.fullscreen:
-                spot = window_position(settings["monitor"])
-                if spot:
-                    self._set_window_rect(spot[0], spot[1], WIN_W, WIN_H)
+            if settings["monitor"] != previous["monitor"]:
+                # 전체화면이면 고른 모니터를 채우고, 풀 때 돌아갈 자리도 그리로 바꿉니다.
+                self._follow_monitor(moved=True)
         except tk.TclError as exc:
             log("[표시] 창 설정을 적용하지 못했습니다: %s" % exc)
         # 화면에 쓰는 말이 바뀌면 이미 적어 둔 글자까지 새 말로 갈아 끼웁니다.
@@ -227,7 +334,17 @@ class MonitorApp:
         if any(settings.get(key) != previous.get(key)
                for key in ("latitude", "longitude", "wallpaper_fps")):
             self._restart_sources()
-        if self.recording:
+        elif settings.get("show_audio_bars", True) != previous.get("show_audio_bars", True):
+            self._sync_sources(not self.hidden_to_tray and not self.recording)
+        # 감시에 쓰는 값이 지금 감시자와 같으면 다시 시작하지 않습니다. 항상 위나
+        # 말만 바꿨는데 감시를 다시 세우면 판정 기준선을 새로 잡게 됩니다.
+        # 비교는 지금 감시 중인 설정과 합니다. 녹화 중에 여러 번 저장하면
+        # 직전 저장이 아직 감시에 들어가지 않았기 때문입니다.
+        if not any(settings.get(key) != self._watching.get(key) for key in WATCH_KEYS):
+            # 녹화 중에 바꿨던 값을 다시 되돌렸다면 미뤄 둔 재시작도 거둡니다.
+            self._pending_watch = None
+            self.add_log("[설정] 환경설정을 저장했습니다.")
+        elif self.recording:
             # 새 감시자는 녹화 중인 파일을 모릅니다. 지금 다시 시작하면 화면이
             # 월페이퍼로 한 번 깜빡이고 경과 시간을 0부터 다시 세며, 중단 기록은
             # 빠지고 시작 기록은 겹칩니다. 그래서 마지막 설정 하나만 들고 있다가
@@ -245,8 +362,21 @@ class MonitorApp:
         self._watching = dict(settings)
         self.dirs = watch_dirs(settings)
         self.interval = settings["interval"]
+        self._configure_disk_watch()
         if self.settings_callback:
             self.settings_callback(settings)
+
+    def _configure_disk_watch(self):
+        if self.disk_watch is not None:
+            self.disk_watch.configure(self.dirs, self.settings.get("disk_warning_gib", 10))
+            self._low_disks = self.disk_watch.low
+
+    def open_history(self):
+        if self._history_window is None or not self._history_window.window.winfo_exists():
+            self._history_window = HistoryWindow(self.root, self.history)
+        else:
+            self._history_window.window.lift()
+            self._history_window.listbox.focus_force()
 
     # ------------------------------------------------------------ 화면
 
@@ -284,6 +414,9 @@ class MonitorApp:
         self._sync_sources(mode == "wall")
         self.wallpaper.set_mode(mode)
         if mode == "rec":
+            # 숨어 있는 동안 받은 마지막 값으로 곧바로 채웁니다. 다음 폴링을
+            # 기다리면 그사이 이전 녹화의 값이나 빈 칸이 보입니다.
+            self._render_state()
             self._refresh_status()
 
     def _start_wallpaper(self):
@@ -298,13 +431,15 @@ class MonitorApp:
         self._sync_sources(False)
 
     def stop_wallpaper(self):
-        """창을 닫을 때 부릅니다. 사건을 꺼내는 타이머도 함께 멈춥니다."""
-        if self._drain_after is not None:
-            try:
-                self.root.after_cancel(self._drain_after)
-            except tk.TclError:
-                pass
-            self._drain_after = None
+        """창을 닫을 때 부릅니다. 사건을 꺼내고 모니터를 보는 타이머도 함께 멈춥니다."""
+        for name in ("_drain_after", "_screens_after"):
+            token = getattr(self, name)
+            if token is not None:
+                try:
+                    self.root.after_cancel(token)
+                except tk.TclError:
+                    pass
+                setattr(self, name, None)
         if self.wallpaper is None:
             self._stop_sources(.5)
             return
@@ -330,24 +465,35 @@ class MonitorApp:
     def _sync_sources(self, want):
         """소리와 음악, 날씨 스레드는 월페이퍼 화면에서만 돌립니다."""
         self._reap_sources()
-        if want and self._wall_audio is None:
-            self._wall_audio = AudioLevels(
-                fps=self.settings.get("wallpaper_fps", 30))
-            self._wall_audio.start()
+        if not want:
+            if self._wall_track is not None:
+                self._stop_sources()
+            return
+        want_audio = self.settings.get("show_audio_bars", True)
+        audio_changed = want_audio != (self._wall_audio is not None)
+        if audio_changed:
+            if want_audio:
+                self._wall_audio = AudioLevels(fps=self.settings.get("wallpaper_fps", 30))
+                self._wall_audio.start()
+            else:
+                self._wall_audio.stop()
+                self._retired_sources.append(self._wall_audio)
+                self._wall_audio = None
+        start = self._wall_track is None
+        if start:
             self._wall_track = NowPlaying(interval=1.0)
             self._wall_track.start()
             self._wall_weather = WeatherWatch(
                 self.settings.get("latitude", 37.5665),
                 self.settings.get("longitude", 126.9780))
             self._wall_weather.start()
+        if start or audio_changed:
             self.wallpaper.set_sources(self._wall_audio, self._wall_track,
                                        self._wall_weather)
-        elif not want and self._wall_audio is not None:
-            self._stop_sources()
 
     def _restart_sources(self):
         """좌표나 빠르기가 바뀌면 공급 스레드를 새 값으로 다시 세웁니다."""
-        if self._wall_audio is None:
+        if self._wall_track is None:
             return
         self._stop_sources()
         self._sync_sources(self.wallpaper is not None
@@ -394,9 +540,37 @@ class MonitorApp:
             shown = tr("(감시 폴더 없음)")
         text = tr("감시 %s   ·   주기 %.1f초   ·   갱신 %s   ·   세션 누적 %d회") % (
             shown, self.interval, self.last_update, self.session_count)
-        if self.warning:
-            text += "   ·   " + self.warning
+        warning = self.warning_text()
+        if warning:
+            # 뒤에 붙이면 960x640 에서 잘려 보이지 않으므로 맨 앞에 둡니다.
+            text = "⚠ %s   ·   %s" % (warning, text)
         self.wallpaper.set_status(text, version.label())
+        # 월페이퍼에는 맨 아래 줄이 없으므로 버전 왼쪽에 경고만 적습니다.
+        self.wallpaper.set_warning("⚠ " + warning if warning else "")
+
+    def warning_text(self):
+        """감시 폴더와 녹화 볼륨의 경고입니다. 문제가 없으면 빈 문자열입니다.
+
+        폴더 경로는 길어서 적지 않고 개수만 적습니다. 어느 폴더인지는 환경설정
+        창이 빨간 테두리로 보여 줍니다. 트레이 툴팁도 이 문구를 씁니다.
+        """
+        missing, denied = self._folder_problems
+        parts = []
+        # 감시할 수 있는 폴더가 하나도 없으면 환경설정으로 안내합니다. 이때는 폴더
+        # 개수 문구가 같은 말을 되풀이하고 좁은 자리에서 말줄임표로 잘리므로 뺍니다.
+        guide = not self.dirs or len(missing) + len(denied) == len(self.dirs)
+        if guide:
+            parts.append(tr("환경설정에서 녹화 폴더를 확인하세요"))
+        if self._low_disks:
+            drive, free = self._low_disks[0]
+            parts.append(tr("디스크 공간 부족 · %s %.1f GiB") % (_short_path(drive), free / GIB))
+            if len(self._low_disks) > 1:
+                parts[-1] = tr("%s 외 %d곳") % (parts[-1], len(self._low_disks) - 1)
+        if missing and not guide:
+            parts.append(tr("감시 폴더 %d곳을 찾을 수 없습니다") % len(missing))
+        if denied and not guide:
+            parts.append(tr("감시 폴더 %d곳을 읽을 권한이 없습니다") % len(denied))
+        return " · ".join(parts)
 
     def add_log(self, text, kind="", detail=""):
         """이벤트 로그에 한 줄 올립니다.
@@ -423,11 +597,17 @@ class MonitorApp:
             self._refresh_status()
 
     def _apply_state(self, event):
+        # 창이 숨어 있거나 월페이퍼여도 마지막 녹화 값은 들고 있습니다.
+        self._last_state = event if event.get("active") else None
         self._set_recording(bool(event.get("active")))
-        if not event.get("active"):
-            return
-        if self.wallpaper is None or self.wallpaper.mode != "rec":
-            return
+        if self._render_state():
+            self._refresh_status()
+
+    def _render_state(self):
+        """들고 있는 마지막 녹화 값을 녹화 화면에 적습니다. 적었으면 True 입니다."""
+        event = self._last_state
+        if event is None or self.wallpaper is None or self.wallpaper.mode != "rec":
+            return False
         path = event["path"]
         mbps = event.get("mbps")
         since = event["since_growth"]
@@ -438,7 +618,7 @@ class MonitorApp:
             human(event["size"]),
             "%.1f Mbps" % mbps if mbps else tr("측정 중"),
             tr("%.1f초 전 증가") % since, os.path.basename(path))
-        self._refresh_status()
+        return True
 
     def _source_label(self, path, name, root):
         """녹화 화면 위쪽에 적는 이름입니다.
@@ -460,6 +640,11 @@ class MonitorApp:
         elif kind == "start":
             name, root = recorder_of(event["path"], self._watching)
             self._active_root = root
+            # 새 녹화의 첫 값으로 바꿔 둡니다. 첫 폴링 값이 오기 전에 화면이 바뀌어도
+            # 이전 녹화의 경과·용량·파일 이름이 섞여 보이지 않습니다.
+            self._last_state = {"kind": "state", "active": True, "path": event["path"],
+                                "elapsed": 0.0, "size": event.get("size") or 0,
+                                "mbps": None, "since_growth": 0.0}
             self._set_recording(True)
             shown = relative_path(event["path"], [root] if root else self.dirs)
             if name and name != SHADOWPLAY:
@@ -468,19 +653,27 @@ class MonitorApp:
                 shown = "%s · %s" % (name, shown)
             self.add_log("[시작] " + shown, "시작", shown)
         elif kind == "stop":
+            path = event.get("path")
+            if path:
+                source, _root = recorder_of(path, self._watching)
+                self.history.appendleft(Recording(
+                    source, path, system_time.strftime("%Y-%m-%d %H:%M:%S"),
+                    event["dur"], event["peak"]))
+                if self._history_window is not None and self._history_window.window.winfo_exists():
+                    self._history_window.refresh(self.history)
             self._active_root = ""
+            self._last_state = None
             self.session_count += 1
             self.add_log("[중단]", "중단", (
                 "%s · %s · %s", event.get("reason", ""), hms(event["dur"]),
                 human(event["peak"])))
             self._set_recording(False)
         elif kind == "health":
-            # 감시 스레드가 매 틱 보내므로 경고가 바뀔 때만 다시 적습니다.
-            missing = event.get("missing") or []
-            warning = (tr("폴더에 접근할 수 없습니다: ")
-                       + ellipsize(", ".join(missing), 48)) if missing else ""
-            if warning != self.warning:
-                self.warning = warning
+            # 감시 스레드가 매 틱 보내므로 상태가 바뀔 때만 다시 적습니다.
+            problems = (tuple(event.get("missing") or ()), tuple(event.get("denied") or ()))
+            if problems != self._folder_problems:
+                self._log_folder_change(problems)
+                self._folder_problems = problems
                 self._refresh_status()
         elif kind == "error":
             # ``reason`` 은 옮길 수 있는 한국어 원문이고 ``message`` 는 예외 문구입니다.
@@ -489,15 +682,33 @@ class MonitorApp:
             self.add_log("[오류] " + message, "오류",
                          ("%s: %s", reason, message) if reason else message)
 
+    def _log_folder_change(self, problems):
+        """감시 폴더에 문제가 생기거나 풀릴 때 한 번씩 기록합니다."""
+        before = set(self._folder_problems[0]) | set(self._folder_problems[1])
+        for label, folders in (("찾을 수 없음", problems[0]), ("읽을 권한 없음", problems[1])):
+            for folder in folders:
+                if folder not in before:
+                    log("[감시] 폴더에 접근할 수 없습니다(%s): %s" % (label, folder))
+        if before and not any(problems):
+            log("[감시] 모든 감시 폴더에 다시 접근할 수 있습니다")
+
     def _drain(self):
         try:
             while True:
-                self._handle(self.queue.get_nowait())
+                event = self.queue.get_nowait()
+                # 감시를 다시 시작하기 전에 들어온 옛 감시자의 사건은 버립니다. 녹화
+                # 중단 사건이 미뤄 둔 설정을 적용하면 같은 차례 안에서도 세대가 바뀌므로
+                # 하나씩 꺼낼 때마다 묻습니다.
+                if self.event_filter(event):
+                    self._handle(event)
         except queue.Empty:
             pass
         except Exception:
             log("[UI 오류] " + traceback.format_exc().rstrip())
         finally:
+            if self.disk_watch is not None and self.disk_watch.low != self._low_disks:
+                self._low_disks = self.disk_watch.low
+                self._refresh_status()
             # stop_wallpaper() 가 멈춘 뒤에는 다시 걸지 않습니다.
             if self._drain_after is not None:
                 self._drain_after = self.root.after(100, self._drain)

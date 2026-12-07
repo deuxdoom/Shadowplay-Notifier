@@ -5,7 +5,10 @@ Spotify 창 제목에서 "아티스트 - 곡" 을 읽습니다. 로그인도 토
 
 앨범 커버는 세 곳을 차례로 찾습니다. 모두 인증이 필요 없습니다.
 
-1. iTunes 공개 검색 (기본 창고, 안 나오면 일본 창고)
+1. iTunes 공개 검색 (기본 창고, 안 나오면 일본 창고). 창 제목이
+   「スピッツ - Chicchana Muteki」 처럼 일본어와 로마자를 섞어 어느 창고의
+   표기와도 맞지 않으면, 검색에 나온 곡을 곡 ID 로 다른 창고에서 다시 받아
+   일본어 표기와 로마자 표기를 함께 대조합니다.
 2. Deezer 공개 검색
 3. Spotify 가 재생하려고 이미 받아 둔 그림
 
@@ -44,6 +47,7 @@ PLAYER_CLASS = "Chrome_WidgetWin_1"
 IDLE_TITLES = ("spotify", "spotify premium", "spotify free", "광고")
 
 SEARCH_URL = "https://itunes.apple.com/search"
+LOOKUP_URL = "https://itunes.apple.com/lookup"
 DEEZER_URL = "https://api.deezer.com/search"
 # Spotify 가 재생하려고 받아 둔 그림이 쌓이는 곳입니다.
 SPOTIFY_CACHE = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Spotify", "Data")
@@ -172,6 +176,16 @@ def _search(artist, title, country, context):
     return body.get("results") or []
 
 
+def _lookup(track_ids, country, context):
+    """곡 ID 로 한 창고에 적힌 이름을 받습니다. 여러 곡을 한 번에 묻습니다."""
+    params = {"id": ",".join(str(value) for value in track_ids)}
+    if country:
+        params["country"] = country
+    url = LOOKUP_URL + "?" + urllib.parse.urlencode(params)
+    body = json.loads(_get(url, context).decode("utf-8"))
+    return body.get("results") or []
+
+
 def _normalized(text):
     """검색 서비스마다 다른 공백·기호·대소문자를 비교 가능한 꼴로 만듭니다."""
     value = unicodedata.normalize("NFKC", str(text or "")).casefold()
@@ -190,12 +204,22 @@ def _similarity(expected, actual):
     return difflib.SequenceMatcher(None, left, right).ratio()
 
 
+def _closest(expected, actual):
+    """이름이 여러 말로 적혀 있으면 가장 가까운 표기의 점수를 씁니다."""
+    names = actual if isinstance(actual, (list, tuple)) else (actual,)
+    return max((_similarity(expected, name) for name in names), default=0.0)
+
+
 def _best_result(items, artist, title, artist_value, title_value):
-    """곡명과 아티스트가 모두 맞는 결과만 고릅니다."""
+    """곡명과 아티스트가 모두 맞는 결과만 고릅니다.
+
+    ``artist_value``·``title_value`` 는 이름 하나나, 같은 곡을 여러 말로 적은
+    이름 목록을 돌려줍니다.
+    """
     best = None
     for item in items:
-        title_score = _similarity(title, title_value(item))
-        artist_score = _similarity(artist, artist_value(item))
+        title_score = _closest(title, title_value(item))
+        artist_score = _closest(artist, artist_value(item))
         score = title_score * 0.72 + artist_score * 0.28
         # 제목이 비슷하다는 이유만으로 다른 아티스트의 동명곡을 쓰지 않습니다.
         if title_score < 0.82 or artist_score < 0.55 or score < 0.80:
@@ -205,35 +229,113 @@ def _best_result(items, artist, title, artist_value, title_value):
     return best[1] if best else None
 
 
-def lookup_cover(artist, title, context, since=None):
-    """검증된 검색 결과를 우선하고 로컬 캐시는 마지막에만 봅니다."""
+def _itunes_cover(item, context):
+    """iTunes 결과의 커버를 큰 크기로 받습니다. 못 받으면 None 입니다."""
+    art = item.get("artworkUrl100") or ""
+    if not art:
+        return None
+    try:
+        return _get(art.replace("100x100bb", COVER_SIZE), context)
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        detail("[음악] iTunes 커버를 받지 못했습니다: %s" % exc)
+        return None
+
+
+def _paired_result(found, artist, title, context):
+    """창고마다 다른 말로 적힌 같은 곡을 곡 ID 로 짝지어 다시 대조합니다.
+
+    iTunes 는 한 창고 안에서 한 말로만 적습니다. 일본 곡이면 JP 창고는
+    「スピッツ - ちっちゃな無敵」, 기본 창고는 「Spitz - Chicchana Muteki」 입니다.
+    Spotify 창 제목은 둘을 섞어 「スピッツ - Chicchana Muteki」 로 보여 주기도
+    해서, 맞는 곡이 검색에 나와도 어느 창고에서나 아티스트나 곡명 한쪽이
+    어긋납니다. 곡 ID 는 창고가 달라도 같으므로 검색에 나온 곡을 다른 창고에서
+    다시 받아 로마자 제목을 일본어 제목과 잇고, 아티스트와 곡명을 두 말로 함께
+    대조합니다. 문턱값은 그대로라 다른 아티스트의 같은 제목 곡은 여전히
+    걸러집니다.
+
+    ``found`` 는 창고별 검색 결과입니다. 새로 검색하지 않고 창고마다 조회를
+    한 번까지만 더 합니다.
+    """
+    groups = {}
+    for country, results in found.items():
+        for item in results:
+            track_id = item.get("trackId")
+            if track_id:
+                groups.setdefault(track_id, {})[country] = item
+    for country in STORES:
+        missing = [track_id for track_id, names in groups.items() if country not in names]
+        if not missing:
+            continue
+        try:
+            results = _lookup(missing, country, context)
+        except (urllib.error.URLError, ValueError, OSError, TimeoutError) as exc:
+            detail("[음악] iTunes 곡 조회 실패(%s): %s" % (country or "기본", exc))
+            continue
+        for item in results:
+            names = groups.get(item.get("trackId"))
+            if names is not None:
+                names[country] = item
+    pairs = [list(names.values()) for names in groups.values() if len(names) > 1]
+    group = _best_result(pairs, artist, title,
+                         lambda items: [item.get("artistName") for item in items],
+                         lambda items: [item.get("trackName") for item in items])
+    if not group:
+        return None
+    detail("[음악] 곡 ID 로 다른 표기와 짝지었습니다: %s" % " = ".join(
+        "%s - %s" % (item.get("artistName"), item.get("trackName")) for item in group))
+    # 앨범 이름은 화면에 나오는 곡 이름과 같은 말로 적힌 쪽에서 가져옵니다.
+    return max(group, key=lambda item: _similarity(title, item.get("trackName")))
+
+
+def lookup_cover(artist, title, context, since=None, wanted=None):
+    """검증된 검색 결과를 우선하고 로컬 캐시는 마지막에만 봅니다.
+
+    ``wanted`` 는 아직 이 곡의 커버가 필요한지 답하는 함수입니다. 조회 단계
+    사이마다 묻고, 곡이 그새 바뀌었으면 남은 조회를 하지 않고 돌아갑니다.
+    """
+    wanted = wanted or (lambda: True)
     album = ""
+    found = {}
+    matched = False
     # 한 창고가 일시적으로 실패해도 다음 창고와 Deezer까지 계속 확인합니다.
     for country in STORES:
+        if not wanted():
+            return album, None
         try:
             results = _search(artist, title, country, context)
         except (urllib.error.URLError, ValueError, OSError, TimeoutError) as exc:
             detail("[음악] iTunes 검색 실패(%s): %s" % (country or "기본", exc))
             continue
+        found[country] = results
         item = _best_result(results, artist, title,
                             lambda value: value.get("artistName"),
                             lambda value: value.get("trackName"))
         if not item:
             continue
+        matched = True
         album = item.get("collectionName") or album
-        art = item.get("artworkUrl100") or ""
-        if art:
-            try:
-                return album, _get(art.replace("100x100bb", COVER_SIZE), context)
-            except (urllib.error.URLError, OSError, TimeoutError) as exc:
-                detail("[음악] iTunes 커버를 받지 못했습니다: %s" % exc)
+        raw = _itunes_cover(item, context)
+        if raw:
+            return album, raw
 
+    if not wanted():
+        return album, None
+    # 어느 창고와도 맞지 않았으면 일본어·로마자를 섞은 제목인지 짝지어 봅니다.
+    item = None if matched else _paired_result(found, artist, title, context)
+    if item:
+        album = item.get("collectionName") or album
+        raw = _itunes_cover(item, context)
+        if raw:
+            return album, raw
+
+    if not wanted():
+        return album, None
     deezer_album, raw = lookup_deezer(artist, title, context)
     album = album or deezer_album or ""
     if raw:
         return album, raw
 
-    if since is not None:
+    if since is not None and wanted():
         raw = cached_cover(since)
         if raw:
             detail("[음악] 곡 전환 직후의 단일 Spotify 캐시를 썼습니다")
@@ -349,7 +451,17 @@ class NowPlaying(threading.Thread):
 
     화면 쪽에서는 :attr:`track` 과 :attr:`version` 만 읽으면 됩니다.
     ``version`` 이 달라졌을 때만 화면을 고쳐 그리면 됩니다.
+
+    창 제목은 이 스레드가 1초마다 읽고, 커버는 따로 둔 작업자 하나가 한 곡씩
+    찾습니다. 2.7.4 까지는 둘이 한 스레드라, 커버를 찾는 몇 초 동안 다음 곡으로
+    넘어가도 제목이 그대로 남았습니다. 작업자는 마지막 곡만 받아 두므로 곡을
+    빠르게 넘겨도 조회가 쌓이지 않고, 끝난 조회는 그 곡이 아직 지금 곡일 때만
+    화면에 올립니다.
     """
+
+    # 검색으로 커버를 못 찾았을 때 Spotify 캐시를 다시 보는 간격(초)입니다.
+    # Spotify 가 커버를 늦게 기록하는 일이 있어 두 번까지만 더 봅니다.
+    CACHE_RETRIES = (2.0, 3.0)
 
     def __init__(self, interval=1.0, want_cover=True):
         super().__init__(name="now-playing", daemon=True)
@@ -359,67 +471,96 @@ class NowPlaying(threading.Thread):
         self.version = 0
         self.stop_event = threading.Event()
         self._ssl = ssl.create_default_context()
+        # 곡이 바뀔 때마다 하나씩 늘어나는 번호와, 작업자가 맡을 마지막 곡입니다.
+        self._lock = threading.Lock()
+        self._serial = 0
+        self._job = None
+        self._wake = threading.Event()
+        self._worker = None
 
     def run(self):
+        if self.want_cover:
+            self._worker = threading.Thread(target=self._covers,
+                                            name="now-playing-cover", daemon=True)
+            self._worker.start()
         last_key = None
-        changed_at = 0.0
-        retry_at = None
-        retries = 0
-        while not self.stop_event.is_set():
-            try:
-                artist, title = parse_title(read_title())
-                key = (artist, title)
-                if key != last_key:
-                    last_key = key
-                    changed_at = time.time()
-                    has_cover = self._update(artist, title, changed_at)
-                    retries = 0
-                    retry_at = (time.monotonic() + 2.0
-                                if title and self.want_cover and not has_cover else None)
-                elif retry_at is not None and time.monotonic() >= retry_at:
-                    if self._retry_cache(artist, title, changed_at):
-                        retry_at = None
-                    else:
-                        retries += 1
-                        retry_at = time.monotonic() + 3.0 if retries < 2 else None
-            except Exception as exc:
-                log("[음악] 곡 정보를 읽다가 멈췄습니다: %s" % exc)
-            self.stop_event.wait(self.interval)
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    artist, title = parse_title(read_title())
+                    if (artist, title) != last_key:
+                        last_key = (artist, title)
+                        self._update(artist, title, time.time())
+                except Exception as exc:
+                    log("[음악] 곡 정보를 읽다가 멈췄습니다: %s" % exc)
+                self.stop_event.wait(self.interval)
+        finally:
+            self._wake.set()
 
     def _update(self, artist, title, changed_at=None):
-        if not title:
-            self.track = Track()
-            self.version += 1
-            return False
-        # 이름을 먼저 올리고 커버는 뒤따라 채웁니다. 화면이 곧바로 바뀝니다.
+        """곡 이름을 곧바로 올리고, 커버는 작업자에게 맡깁니다."""
         changed_at = time.time() if changed_at is None else changed_at
-        self.track = Track(artist=artist, title=title)
-        self.version += 1
-        if not self.want_cover:
-            return False
-        album, raw = lookup_cover(artist, title, self._ssl, changed_at)
-        # 커버를 받는 동안 곡이 또 바뀌었으면 지금 것을 버립니다.
-        if parse_title(read_title()) != (artist, title):
+        with self._lock:
+            self._serial += 1
+            self.track = Track(artist=artist, title=title) if title else Track()
+            self.version += 1
+            # 앞서 맡긴 곡이 아직 시작되지 않았으면 이 곡으로 바꿔 둡니다.
+            self._job = ((self._serial, artist, title, changed_at)
+                         if title and self.want_cover else None)
+        # 곡이 바뀐 것을 작업자에게 알립니다. 캐시를 다시 보려고 기다리던
+        # 작업자는 그 곡을 그만두고 새 곡으로 넘어갑니다.
+        self._wake.set()
+
+    def _current(self, serial):
+        return not self.stop_event.is_set() and self._serial == serial
+
+    def _covers(self):
+        """커버를 한 곡씩 찾는 작업자입니다."""
+        while not self.stop_event.is_set():
+            self._wake.wait()
+            self._wake.clear()
+            with self._lock:
+                job, self._job = self._job, None
+            if job is None:
+                continue
+            try:
+                self._find_cover(*job)
+            except Exception as exc:
+                log("[음악] 커버를 찾다가 멈췄습니다: %s" % exc)
+
+    def _find_cover(self, serial, artist, title, changed_at):
+        album, raw = lookup_cover(artist, title, self._ssl, changed_at,
+                                  wanted=lambda: self._current(serial))
+        if not self._apply(serial, album, raw):
+            return
+        detail("[음악] %s - %s%s" % (artist, title, " (커버 있음)" if raw else ""))
+        for delay in (() if raw else self.CACHE_RETRIES):
+            # 기다리는 동안 곡이 바뀌거나 멈추면 그만둡니다.
+            if self._wake.wait(delay) or not self._current(serial):
+                return
+            raw = cached_cover(changed_at)
+            if raw and self._apply(serial, None, raw):
+                detail("[음악] 늦게 받은 Spotify 캐시 커버를 적용했습니다")
+                return
+
+    def _apply(self, serial, album, raw):
+        """찾은 커버를 올립니다. 그새 곡이 바뀌었으면 버리고 False 입니다.
+
+        ``album`` 이 None 이면 앞서 적은 앨범 이름을 그대로 둡니다.
+        """
+        if not self._current(serial):
             return False
         accent = imaging.dominant_color(raw) if raw else None
-        self.track = Track(artist=artist, title=title, album=album or "",
-                           cover=raw, accent=accent)
-        self.version += 1
-        detail("[음악] %s - %s%s" % (artist, title, " (커버 있음)" if raw else ""))
-        return bool(raw)
-
-    def _retry_cache(self, artist, title, changed_at):
-        """검색 뒤 늦게 기록된 단일 캐시를 두 번까지만 다시 확인합니다."""
-        raw = cached_cover(changed_at)
-        if not raw or parse_title(read_title()) != (artist, title):
-            return False
-        current = self.track
-        accent = imaging.dominant_color(raw)
-        self.track = Track(artist=artist, title=title, album=current.album,
-                           cover=raw, accent=accent)
-        self.version += 1
-        detail("[음악] 늦게 받은 Spotify 캐시 커버를 적용했습니다")
+        with self._lock:
+            if self._serial != serial:
+                return False
+            current = self.track
+            self.track = Track(artist=current.artist, title=current.title,
+                               album=current.album if album is None else (album or ""),
+                               cover=raw, accent=accent)
+            self.version += 1
         return True
 
     def stop(self):
         self.stop_event.set()
+        self._wake.set()
